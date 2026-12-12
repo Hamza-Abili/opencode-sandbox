@@ -26,7 +26,7 @@ import { contains } from "./path-utils.ts";
 import { DEFAULT_OPTIONS, type SandboxOptions, type WebFetchMode } from "./types.ts";
 
 const POLICY_FILENAME = "opencode-sandbox.json";
-const MAX_POLICY_BYTES = 1_048_576;
+export const MAX_POLICY_BYTES = 1_048_576;
 
 const KNOWN_KEYS = new Set([
   "network",

@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.4.0 — guided policy setup
+
+- **Guided policy setup.** `opencode-sandbox init` generates the user trusted
+  policy with a short TTY wizard or scriptable flags, validates every path with
+  the runtime layout checks, writes atomically with mode `0600`, and refuses
+  symlink targets, targets inside a writable mount, the system policy path, and
+  overwrite without `--force`. It returns non-zero if the runtime would ignore
+  the result. `--print` emits the JSON for review without writing. `doctor`
+  points at it when no user policy exists.
+- **Install UX.** The V2 install path is now
+  `opencode plugin add @hamzaabili/opencode-sandbox`; the manual config remains
+  as the per-project alternative. README adds a contents list and exact Ubuntu
+  24.04+ AppArmor commands instead of pointing at generic guidance.
+- **Diagnostics.** When `bwrap` exists but the probe fails under Ubuntu's
+  AppArmor user-namespace restriction, `doctor` now says which profile to
+  enable.
+- **Supply chain.** npm releases publish with provenance. CI pins Bun 1.4.3,
+  uses read-only token permissions, and installs the packed tarball in a clean
+  project before publish.
+- **Contributing.** Added `CONTRIBUTING.md`.
+
 ## 0.3.0 — trusted policy and workspace hardening
 
 Security release. Versions up to and including 0.2.1 read security policy from

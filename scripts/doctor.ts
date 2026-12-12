@@ -52,7 +52,7 @@ function parseArgs(argv: string[]): Args {
   return args;
 }
 
-function version(): string {
+export function version(): string {
   try {
     const file = path.resolve(import.meta.dir, "..", "package.json");
     return (JSON.parse(fs.readFileSync(file, "utf8")) as { version?: string }).version ?? "unknown";
@@ -75,6 +75,30 @@ function binaryVersion(binary: string, platform: Platform): string | undefined {
   } catch {
     return undefined;
   }
+}
+
+/** Ubuntu 24.04+ blocks unprivileged user namespaces unless a profile allows them. */
+function apparmorUsernsRestricted(): boolean {
+  try {
+    return (
+      fs.readFileSync("/proc/sys/kernel/apparmor_restrict_unprivileged_userns", "utf8").trim() ===
+      "1"
+    );
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Recognize a user-namespace denial, not every bwrap failure. On Ubuntu 24.04+
+ * the sysctl above is 1 by default, so matching only that would blame AppArmor
+ * for a missing shell or an unrelated permission error.
+ */
+export function usernsDenied(error: string | undefined): boolean {
+  if (error === undefined) return false;
+  return /setting up uid map|creating new namespace|non-privileged user namespaces|unprivileged user namespaces|unshare[^\n]*(?:permission denied|operation not permitted)/i.test(
+    error
+  );
 }
 
 function policySummary(options: SandboxOptions) {
@@ -188,6 +212,9 @@ async function main(): Promise<number> {
           ? "invalid"
           : "absent";
     console.log(`trusted policy: ${paths.user} (${userState})`);
+    if (userState === "absent") {
+      console.log("  create one with: bunx --bun @hamzaabili/opencode-sandbox init");
+    }
     console.log(
       `system policy: ${paths.system} (${policy.system.used ? "active" : policy.system.present ? "invalid" : "absent"})`
     );
@@ -221,7 +248,16 @@ async function main(): Promise<number> {
     } else if (layoutError !== undefined || policy.errors.length > 0) {
       console.log("next: fix the policy/layout errors above; the plugin fails closed.");
     } else if (!ready) {
-      if (resolved?.ok) {
+      if (
+        resolved?.ok &&
+        platform === "linux" &&
+        apparmorUsernsRestricted() &&
+        usernsDenied(sandboxError)
+      ) {
+        console.log(
+          "next: AppArmor restricts unprivileged user namespaces; enable the bwrap-userns-restrict profile (README, Requirements)."
+        );
+      } else if (resolved?.ok) {
         console.log(
           "next: the sandbox binary exists but the generated wrapper failed; check the shell and paths above."
         );
@@ -243,4 +279,6 @@ async function main(): Promise<number> {
   return 0;
 }
 
-process.exit(await main());
+export { main };
+
+if (import.meta.main) process.exit(await main());

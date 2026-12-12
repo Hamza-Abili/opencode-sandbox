@@ -6,7 +6,7 @@
 [![GitHub stars](https://img.shields.io/github/stars/Hamza-Abili/opencode-sandbox?style=social)](https://github.com/Hamza-Abili/opencode-sandbox/stargazers)
 [![license](https://img.shields.io/badge/license-MIT-blue)](https://github.com/Hamza-Abili/opencode-sandbox/blob/main/LICENSE)
 
-**Native command sandbox for OpenCode V1 and V2.**
+**Fail-closed, zero-dependency native command sandbox for OpenCode V1 and V2.**
 
 Agent shell commands run inside the OS sandbox by default:
 [bubblewrap](https://github.com/containers/bubblewrap) on Linux and
@@ -40,12 +40,42 @@ timeout, permission rules and session history keep their original values.
 The V1 path uses the legacy `tool.execute.before` hook; see [V1](#opencode-v1)
 for its documented limitations.
 
+## Contents
+
+- [Requirements](#requirements)
+- [Install (OpenCode V2)](#install-opencode-v2)
+- [Install (OpenCode V1)](#install-opencode-v1)
+- [Trusted policy](#trusted-policy)
+- [Guided setup](#guided-setup)
+- [What is sandboxed](#what-is-sandboxed)
+- [Tool guard (V2)](#tool-guard-v2)
+- [What is not sandboxed](#what-is-not-sandboxed)
+- [Why this one](#why-this-one)
+- [OpenCode sandbox without Docker](#opencode-sandbox-without-docker)
+- [Whole-process sandboxes](#whole-process-sandboxes-nono-openshell)
+- [Verification](#verification)
+- [Diagnostics](#diagnostics)
+- [Support](#support)
+
 ## Requirements
 
 - **Linux**: `bubblewrap` installed system-wide. Debian/Ubuntu:
   `sudo apt install bubblewrap`.
-  On Ubuntu 24.04+ unprivileged user namespaces are restricted by AppArmor;
-  enable the `bwrap-userns-restrict` profile as documented by bubblewrap.
+  On Ubuntu 24.04+ unprivileged user namespaces are restricted by AppArmor.
+  If `doctor` reports the AppArmor/user-namespace hint, enable the
+  `bwrap-userns-restrict` profile shipped in `apparmor-profiles`:
+
+  ```bash
+  sudo apt install apparmor-profiles
+  sudo install -m 0644 /usr/share/apparmor/extra-profiles/bwrap-userns-restrict \
+    /etc/apparmor.d/bwrap-userns-restrict
+  sudo apparmor_parser -r /etc/apparmor.d/bwrap-userns-restrict
+  ```
+
+  Do **not** disable the restriction globally with
+  `kernel.apparmor_restrict_unprivileged_userns=0`. See
+  [bubblewrap-on-ubuntu](https://github.com/dfaerch/bubblewrap-on-ubuntu)
+  for background and a patched 24.04 profile if Flatpak apps regress.
 - **macOS**: built-in `/usr/bin/sandbox-exec` (Seatbelt). Works on current
   macOS releases; the CI matrix runs the real macOS integration tests on a
   GitHub macOS runner.
@@ -66,20 +96,27 @@ Native Windows is not supported. Use WSL2, where OpenCode is a normal Linux
 process:
 
 1. Install OpenCode **inside the WSL distro**, not on Windows.
-2. `sudo apt install bubblewrap`. On Ubuntu 24.04+, install/enable the
-   `bwrap-userns-restrict` AppArmor profile (see the bubblewrap documentation).
+2. `sudo apt install bubblewrap`. On Ubuntu 24.04+, if the doctor probe
+   fails with a user-namespace denial, enable the `bwrap-userns-restrict`
+   AppArmor profile (commands in [Requirements](#requirements)).
 3. Keep projects under the Linux filesystem (`~/src/...`), not `/mnt/c/...`.
 4. Verify with `bunx --bun @hamzaabili/opencode-sandbox doctor`.
 5. Start OpenCode from the WSL shell. If you use the Desktop app, point it at
    the WSL server as usual; the sandbox runs where the server runs.
 
 The startup log adds `wsl=<distro>` when it detects WSL. `doctor` reports the
-same and points at the AppArmor/userns check when the probe fails.
+same and points at the AppArmor/userns check when the probe fails with a
+user-namespace denial.
 
 ## Install (OpenCode V2)
 
-Add the plugin to your config. Security options do **not** belong here; see
-[Trusted policy](#trusted-policy).
+```bash
+opencode plugin add @hamzaabili/opencode-sandbox
+```
+
+That writes the plugin to your global OpenCode config. To enable it for one
+project instead, or on an OpenCode build without `plugin add`, add it to that
+project's `opencode.json`:
 
 ```jsonc
 {
@@ -87,6 +124,9 @@ Add the plugin to your config. Security options do **not** belong here; see
   "plugins": ["@hamzaabili/opencode-sandbox"]
 }
 ```
+
+Security options do **not** belong in this config; see
+[Trusted policy](#trusted-policy).
 
 Restart OpenCode. On load the plugin logs:
 
@@ -174,6 +214,30 @@ Example `~/.config/opencode/opencode-sandbox.json`:
   "passEnv": ["NODE_OPTIONS"]
 }
 ```
+
+### Guided setup
+
+`opencode-sandbox init` generates the user policy, validates every mount and
+denied path with the same layout code used by the sandbox (using the selected
+project for relative paths), and writes atomically with mode `0600`. It refuses
+to overwrite an existing file without `--force`, refuses symlink targets and
+targets inside a writable mount, and never edits the system policy. It reports
+a failure if the runtime would ignore the written file.
+
+With no options on a TTY it runs a short wizard. Flags make it scriptable:
+
+```bash
+bunx --bun @hamzaabili/opencode-sandbox init
+bunx --bun @hamzaabili/opencode-sandbox init --network allow --writable ~/.cache/uv
+bunx --bun @hamzaabili/opencode-sandbox init --webfetch deny --denied .env --print
+```
+
+`--print` writes the JSON to stdout without touching the config, so you can
+review it or adapt it into a root-owned system policy. `--workspace` selects
+the project used for validation (default: the current directory); mount paths
+are written as absolute paths, while `deniedPaths` stay relative to each
+workspace. `init` only offers the common policy settings; `mode`, `toolGuard`,
+`shell` and `unsandboxedCommands` remain deliberate manual edits.
 
 ### Migrating from 0.2.x
 
@@ -527,7 +591,9 @@ bunx --bun @hamzaabili/opencode-sandbox doctor --workspace /path/to/project
 Exit codes: `0` ready, `1` policy/layout/probe problem, `2` usage error. The
 doctor needs Bun (OpenCode's own runtime); it does not start a model or a
 server. It never prints environment values; `--json` includes local paths and
-environment variable names but not `unsandboxedCommands` values.
+environment variable names but not `unsandboxedCommands` values. When the user
+policy is absent, the human output points at
+`bunx --bun @hamzaabili/opencode-sandbox init`.
 
 ## Other OpenCode plugins by the same author
 
@@ -546,6 +612,7 @@ Same constraints: MIT, zero runtime dependencies, OpenCode V1 + V2.
   [Discussions](https://github.com/Hamza-Abili/opencode-sandbox/discussions).
 - Security: [private advisory](https://github.com/Hamza-Abili/opencode-sandbox/security/advisories/new),
   never a public issue.
+- Contributing: read [CONTRIBUTING.md](CONTRIBUTING.md) before opening a PR.
 - If this saves you time, a [star](https://github.com/Hamza-Abili/opencode-sandbox/stargazers)
   helps other OpenCode users find it.
 
@@ -571,6 +638,16 @@ src/
   wsl.ts        WSL2 detection
   options.ts    secure defaults
   index.ts      dual V1/V2 entrypoint
+```
+
+`scripts/` contains the CLI:
+
+```
+scripts/
+  cli.ts        command router (doctor, init)
+  doctor.ts     non-destructive diagnostics
+  init.ts       trusted-policy generator (wizard or flags)
+  smoke.ts      live OpenCode smoke test
 ```
 
 MIT licensed.

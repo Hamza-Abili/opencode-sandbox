@@ -41,6 +41,28 @@ jobs:
       - name: Doctor smoke
         run: bun scripts/doctor.ts doctor --json >/dev/null
 
+      - name: Pack and install the published artifact
+        run: |
+          npm pack --silent > pack.txt
+          work=$(mktemp -d)
+          cd "$work"
+          bun init -y >/dev/null
+          bun add "$GITHUB_WORKSPACE/$(cat "$GITHUB_WORKSPACE/pack.txt")"
+          BIN=node_modules/.bin/opencode-sandbox
+          "$BIN" --version
+          "$BIN" init --help >/dev/null
+          "$BIN" doctor --workspace "$work"
+          "$BIN" init --workspace "$work" --denied .env --print > init.json
+          grep -q '"deniedPaths"' init.json
+          config=$(mktemp -d)
+          OPENCODE_CONFIG_DIR="$config" "$BIN" init --workspace "$work" --denied .env
+          mode=$(stat -c %a "$config/opencode-sandbox.json" 2>/dev/null || stat -f %Lp "$config/opencode-sandbox.json")
+          test "$mode" = 600
+          if OPENCODE_CONFIG_DIR="$config" "$BIN" init --workspace "$work" --denied .env; then
+            echo "expected init to refuse overwrite" >&2
+            exit 1
+          fi
+
       - name: Tag must match package version
         run: |
           version=$(bun -e "const p = require('./package.json'); console.log(p.version)")
@@ -54,6 +76,7 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      id-token: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -83,4 +106,4 @@ jobs:
             echo "::notice::$version is already published - skipping npm publish"
             exit 0
           fi
-          npm publish --ignore-scripts --access public
+          npm publish --ignore-scripts --access public --provenance

@@ -6,6 +6,9 @@ on:
   pull_request:
     branches: [main]
 
+permissions:
+  contents: read
+
 jobs:
   ci:
     strategy:
@@ -15,10 +18,12 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
-          bun-version: latest
+          bun-version: 1.4.3
 
       - name: Install dependencies
         run: bun install --frozen-lockfile --ignore-scripts
@@ -36,3 +41,38 @@ jobs:
 
       - name: Doctor smoke
         run: bun scripts/doctor.ts doctor --json >/dev/null
+
+  package:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: 1.4.3
+
+      - name: Install bubblewrap
+        run: sudo apt-get update && sudo apt-get install -y bubblewrap
+
+      - name: Pack and install the published artifact
+        run: |
+          npm pack --silent > pack.txt
+          work=$(mktemp -d)
+          cd "$work"
+          bun init -y >/dev/null
+          bun add "$GITHUB_WORKSPACE/$(cat "$GITHUB_WORKSPACE/pack.txt")"
+          BIN=node_modules/.bin/opencode-sandbox
+          "$BIN" --version
+          "$BIN" init --help >/dev/null
+          "$BIN" doctor --workspace "$work"
+          "$BIN" init --workspace "$work" --denied .env --print > init.json
+          grep -q '"deniedPaths"' init.json
+          config=$(mktemp -d)
+          OPENCODE_CONFIG_DIR="$config" "$BIN" init --workspace "$work" --denied .env
+          test "$(stat -c %a "$config/opencode-sandbox.json")" = 600
+          if OPENCODE_CONFIG_DIR="$config" "$BIN" init --workspace "$work" --denied .env; then
+            echo "expected init to refuse overwrite" >&2
+            exit 1
+          fi
