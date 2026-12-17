@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.4.1 — browser limits on macOS
+
+- **Documented macOS browser limits.** README and SECURITY now state that the
+  profile grants only a narrow IPC baseline and denies the Mach/IOKit services
+  Chromium or Firefox needs, so Playwright and agent-driven browser checks are
+  not supported and are expected to fail; CI does not run a browser. There is
+  no browser-specific switch: run the browser outside OpenCode, or accept the
+  wider boundary of `mode: "permissive"` or a trusted `unsandboxedCommands`
+  entry.
+- Docs only, no code change.
+
 ## 0.4.0 — guided policy setup
 
 - **Guided policy setup.** `opencode-sandbox init` generates the user trusted

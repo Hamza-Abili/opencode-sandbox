@@ -441,6 +441,15 @@ skips the guard only when the shell sandbox itself cannot be installed.
   Managed hosts can pin the plugin in `/etc/opencode/opencode.json`; for
   hostile repositories use a whole-process sandbox.
 - Windows native (PowerShell). Use WSL2; the plugin fails closed on `win32`.
+- **Browsers and Playwright on macOS are not supported.** The profile grants
+  only a narrow IPC baseline — same-sandbox `process-info`, IOSurface IOKit,
+  POSIX shared memory and a fixed Mach lookup list — and denies `mach-register`
+  plus the broader Mach and IOKit services a Chromium or Firefox process needs,
+  so browser checks are expected to fail rather than start (CI does not run a
+  browser). There is no browser-specific switch. Run browser tests outside
+  OpenCode, or accept the wider boundary of `mode: "permissive"` or a trusted
+  `unsandboxedCommands` entry (exact command or `prefix *`, which authorizes
+  every argument).
 - When OpenCode is opened in a **subdirectory** of a repository, sibling
   submodules outside that subdirectory are repository content the sandbox cannot
   write; they are not individually protected and remain trusted-repository
@@ -560,7 +569,7 @@ surfaces that are not the sandbox itself:
 
 ```bash
 bun install
-bun run ci      # biome + tsc + 216 tests (real sandbox integration included)
+bun run ci      # biome + tsc + 248 tests (real sandbox integration included)
 bun run smoke   # live OpenCode 2.x shell + boundary check (OPENCODE_BIN to override)
 bun run doctor  # non-destructive policy/bwrap/Seatbelt/WSL diagnostics
 bun run compat  # ci + smoke; the daily upstream-watch runs this before moving the tested-on anchor

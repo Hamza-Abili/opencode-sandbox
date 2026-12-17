@@ -198,6 +198,15 @@ a non-empty `webfetchAllowlist` when exfiltration is in scope.
   command** from planting those files; a repository that already ships a
   malicious plugin or config is trusted code before this plugin loads. Use a
   whole-process sandbox for that threat.
+- **macOS browsers are not supported.** The profile grants only a narrow IPC
+  baseline (same-sandbox `process-info`, IOSurface IOKit, POSIX shared memory
+  and a fixed Mach lookup list) and denies `mach-register` plus the broader
+  Mach/IOKit services Chromium or Firefox needs, so Playwright and
+  agent-driven browser checks are expected to fail; CI does not exercise a
+  browser. There is no `allowBrowserProcess`-style exemption, because it would
+  re-open the services the sandbox removes. Run the browser outside OpenCode,
+  or accept the wider boundary of `mode: "permissive"` or a trusted
+  `unsandboxedCommands` entry.
 - An OpenCode project config can **remove** a plugin before it runs
   (`"plugins": []` or `"-@hamzaabili/opencode-sandbox"`). No plugin can make
   itself non-removable today
