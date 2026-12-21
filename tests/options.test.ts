@@ -11,8 +11,9 @@ describe("parseOptions", () => {
     expect(options.readablePaths).toEqual([]);
     expect(options.passEnv).toEqual([]);
     expect(options.toolGuard).toBe("enforce");
-    expect(options.webfetch).toBe("allow");
+    expect(options.webfetch).toBe("deny");
     expect(options.webfetchAllowlist).toEqual([]);
+    expect(options.networkAllowlist).toEqual([]);
     expect(path.isAbsolute(options.shell)).toBe(true);
   });
 
@@ -49,7 +50,7 @@ describe("parseOptions", () => {
   test("accepts toolGuard off when no webfetch policy is configured", () => {
     const options = parseOptions({ toolGuard: "off" }, "/tmp/project");
     expect(options.toolGuard).toBe("off");
-    expect(options.webfetch).toBe("allow");
+    expect(options.webfetch).toBe("deny");
     expect(options.webfetchAllowlist).toEqual([]);
   });
 
@@ -81,7 +82,7 @@ describe("parseOptions", () => {
     expect(parsed.options.readablePaths).toEqual([]);
     expect(parsed.options.passEnv).toEqual([]);
     expect(parsed.options.toolGuard).toBe("enforce");
-    expect(parsed.options.webfetch).toBe("allow");
+    expect(parsed.options.webfetch).toBe("deny");
     expect(path.isAbsolute(parsed.options.shell)).toBe(true);
   });
 

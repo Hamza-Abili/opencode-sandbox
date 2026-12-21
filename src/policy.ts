@@ -18,6 +18,7 @@
  * defaults, never partially applied.
  */
 
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -30,6 +31,7 @@ export const MAX_POLICY_BYTES = 1_048_576;
 
 const KNOWN_KEYS = new Set([
   "network",
+  "networkAllowlist",
   "mode",
   "writablePaths",
   "readablePaths",
@@ -70,12 +72,37 @@ export function trustedPolicyPaths(
   return { user, system };
 }
 
+/**
+ * Per-project trusted policy path: the canonical workspace path identifies
+ * the file, so moving or renaming a project does not silently inherit another
+ * project's wider policy. It lives outside every workspace under the user's
+ * OpenCode config directory and is user-owned with the same 0600 rules as the
+ * global user policy.
+ */
+export function projectPolicyPath(
+  workspace: string,
+  env: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform
+): string {
+  return projectPolicyPathForUser(
+    trustedPolicyPaths(env, platform).user,
+    realOr(path.resolve(workspace))
+  );
+}
+
+function projectPolicyPathForUser(userPolicyPath: string, workspaceReal: string): string {
+  const hash = createHash("sha256").update(workspaceReal).digest("hex").slice(0, 16);
+  return path.join(path.dirname(userPolicyPath), "sandbox", "projects", `${hash}.json`);
+}
+
 export interface PolicySource {
   path: string;
   present: boolean;
   used: boolean;
   /** Present and parsed, but skipped because the system policy is invalid. */
   ignored: boolean;
+  /** Present and parsed, but not used because a per-project policy applies. */
+  shadowed: boolean;
 }
 
 export interface ResolvedPolicy {
@@ -83,6 +110,8 @@ export interface ResolvedPolicy {
   warnings: string[];
   errors: string[];
   user: PolicySource;
+  /** Per-project trusted policy; when active it replaces the global user file. */
+  project: PolicySource;
   system: PolicySource;
 }
 
@@ -94,7 +123,9 @@ export function logPolicy(resolved: ResolvedPolicy): void {
   for (const warning of resolved.warnings) {
     console.warn(`[opencode-sandbox] policy: ${warning}`);
   }
-  if (resolved.user.used) {
+  if (resolved.project.used) {
+    console.log(`[opencode-sandbox] trusted project policy: ${resolved.project.path}`);
+  } else if (resolved.user.used) {
     console.log(`[opencode-sandbox] trusted policy: ${resolved.user.path}`);
   } else if (resolved.system.used) {
     console.log(`[opencode-sandbox] trusted policy: ${resolved.system.path}`);
@@ -216,6 +247,15 @@ function intersect(values: readonly string[], cap: readonly string[]): string[] 
   return values.filter((value) => cap.includes(value));
 }
 
+/**
+ * The system allowlist is a cap, not an addition: a rule survives only when
+ * the administrator baseline lists the same pattern. Pattern subsumption is
+ * intentionally not guessed; list the exact patterns the admin allows.
+ */
+function capAllowlist(user: readonly string[], system: readonly string[]): string[] {
+  return intersect(user, system);
+}
+
 export function capBySystem(user: SandboxOptions, system: SandboxOptions): SandboxOptions {
   const webfetch = strictestWebfetch(
     user.webfetch,
@@ -223,8 +263,10 @@ export function capBySystem(user: SandboxOptions, system: SandboxOptions): Sandb
     system.webfetch,
     system.webfetchAllowlist
   );
+  const networkAllowlist = capAllowlist(user.networkAllowlist, system.networkAllowlist);
   return {
     network: system.network === "deny" ? "deny" : user.network,
+    networkAllowlist,
     mode: system.mode === "enforce" ? "enforce" : user.mode,
     writablePaths: intersect(user.writablePaths, system.writablePaths),
     readablePaths: intersect(user.readablePaths, system.readablePaths),
@@ -263,6 +305,16 @@ function tighten(
     }
   }
 
+  if (present.has("networkAllowlist")) {
+    if (plugin.networkAllowlist.length === 0) {
+      next.networkAllowlist = [];
+    } else {
+      warnings.push(
+        `networkAllowlist in plugin options cannot widen the sandbox; set it in ${userPath}`
+      );
+    }
+  }
+
   if (present.has("mode")) {
     if (plugin.mode === "enforce") next.mode = "enforce";
     else if (effective.mode === "enforce") warnings.push(widenWarning("mode", userPath));
@@ -277,6 +329,18 @@ function tighten(
 
   if (present.has("webfetch") || present.has("webfetchAllowlist")) {
     if (next.toolGuard === "enforce") {
+      const requestedWider =
+        (effective.webfetch === "deny" && plugin.webfetch === "allow") ||
+        (effective.webfetchAllowlist.length > 0 &&
+          ((plugin.webfetch === "allow" && plugin.webfetchAllowlist.length === 0) ||
+            plugin.webfetchAllowlist.some(
+              (entry) => !effective.webfetchAllowlist.includes(entry)
+            )));
+      if (requestedWider) {
+        warnings.push(
+          `webfetch options in plugin options cannot widen the sandbox; set them in ${userPath}`
+        );
+      }
       const webfetch = strictestWebfetch(
         effective.webfetch,
         effective.webfetchAllowlist,
@@ -329,13 +393,19 @@ export function resolveEffectiveOptions(
   const uid = context.uid ?? (typeof process.getuid === "function" ? process.getuid() : undefined);
   const paths = context.paths ?? trustedPolicyPaths(env, platform);
   const workspaceReal = realOr(workspace);
+  const projectPath = projectPolicyPathForUser(paths.user, workspaceReal);
 
+  const projectLoaded = loadPolicy(projectPath, workspaceReal, "user", uid);
   const userLoaded = loadPolicy(paths.user, workspaceReal, "user", uid);
   const systemLoaded = loadPolicy(paths.system, workspaceReal, "system", uid);
-  const errors = [...userLoaded.errors, ...systemLoaded.errors];
+  const errors = [...projectLoaded.errors, ...userLoaded.errors, ...systemLoaded.errors];
   const systemInvalid = systemLoaded.errors.length > 0;
-  if (systemInvalid && userLoaded.options !== undefined) {
-    errors.push(`${paths.user} ignored because the system policy is invalid`);
+  const projectUsable = projectLoaded.options !== undefined;
+  const projectInvalid = projectLoaded.errors.length > 0;
+  if (systemInvalid && (userLoaded.options !== undefined || projectUsable || projectInvalid)) {
+    errors.push(
+      `${projectUsable || projectInvalid ? projectPath : paths.user} ignored because the system policy is invalid`
+    );
   }
 
   let effective: SandboxOptions = { ...DEFAULT_OPTIONS };
@@ -343,20 +413,31 @@ export function resolveEffectiveOptions(
     // A system policy that is present but invalid must fail safe: do not let
     // the user file run without the administrator's cap.
     effective = { ...DEFAULT_OPTIONS };
+  } else if (projectInvalid) {
+    // A malformed per-project policy is not silently replaced by the global
+    // user policy, which may be wider: fail safe to secure defaults.
+    effective = { ...DEFAULT_OPTIONS };
   } else {
-    if (userLoaded.options !== undefined) effective = { ...userLoaded.options };
-    if (systemLoaded.options !== undefined)
+    if (projectUsable && projectLoaded.options !== undefined) {
+      effective = { ...projectLoaded.options };
+    } else if (userLoaded.options !== undefined) {
+      effective = { ...userLoaded.options };
+    }
+    if (systemLoaded.options !== undefined) {
       effective = capBySystem(effective, systemLoaded.options);
+    }
   }
 
   const plugin = parseOptionsSafe(rawPluginOptions, workspace);
   for (const error of plugin.errors) errors.push(`plugin options: ${error}`);
 
+  const activePolicyPath = projectUsable && !systemInvalid ? projectPath : paths.user;
+
   // A malformed plugin option disables all of its tightening: never let a
   // fallback value silently change the trusted policy.
   const tightened =
     plugin.errors.length === 0
-      ? tighten(effective, plugin.options, plugin.present, rawPluginOptions, paths.user)
+      ? tighten(effective, plugin.options, plugin.present, rawPluginOptions, activePolicyPath)
       : { options: effective, warnings: [] };
   return {
     options: tightened.options,
@@ -365,14 +446,23 @@ export function resolveEffectiveOptions(
     user: {
       path: paths.user,
       present: userLoaded.options !== undefined || userLoaded.errors.length > 0,
-      used: userLoaded.options !== undefined && !systemInvalid,
+      used: userLoaded.options !== undefined && !systemInvalid && !projectUsable && !projectInvalid,
       ignored: userLoaded.options !== undefined && systemInvalid,
+      shadowed: userLoaded.options !== undefined && (projectUsable || projectInvalid),
+    },
+    project: {
+      path: projectPath,
+      present: projectUsable || projectInvalid,
+      used: projectUsable && !systemInvalid,
+      ignored: (projectUsable || projectInvalid) && systemInvalid,
+      shadowed: false,
     },
     system: {
       path: paths.system,
       present: systemLoaded.options !== undefined || systemLoaded.errors.length > 0,
       used: systemLoaded.options !== undefined,
       ignored: false,
+      shadowed: false,
     },
   };
 }

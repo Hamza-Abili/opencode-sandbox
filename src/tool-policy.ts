@@ -92,6 +92,8 @@ export interface ToolPolicy {
   readonly deniedPaths: readonly string[];
   readonly webfetch: "allow" | "deny";
   readonly webfetchAllowlist: readonly string[];
+  /** Optional audit callback invoked when a tool call is refused. */
+  readonly onDeny?: (action: string) => void;
 }
 
 function canonicalRoots(values: readonly string[], hostHome: string): string[] {
@@ -339,9 +341,10 @@ function isWebfetchAllowed(url: string, policy: ToolPolicy): boolean {
   return policy.webfetchAllowlist.some((pattern) => matchesHost(pattern, host));
 }
 
-function deny(event: PermissionEvaluation, reason: string): void {
+function deny(event: PermissionEvaluation, reason: string, policy?: ToolPolicy): void {
   event.effect = "deny";
   event.message = `[opencode-sandbox] ${reason}`;
+  policy?.onDeny?.(event.action);
 }
 
 /**
@@ -392,12 +395,16 @@ export function evaluatePermission(event: PermissionEvaluation, policy: ToolPoli
           !isReadAllowed(resource, policy, false) ||
           instructionLeak(resource, policy, false, "v2", !path.isAbsolute(resource)) !== undefined
       );
-      if (denied !== undefined) deny(event, denialReason("read", denied, policy, false, false));
+      if (denied !== undefined) {
+        deny(event, denialReason("read", denied, policy, false, false), policy);
+      }
       return;
     }
     case "edit": {
       const denied = event.resources.find((resource) => !isWriteAllowed(resource, policy, false));
-      if (denied !== undefined) deny(event, denialReason("write", denied, policy, true, false));
+      if (denied !== undefined) {
+        deny(event, denialReason("write", denied, policy, true, false), policy);
+      }
       return;
     }
     case "glob":
@@ -408,13 +415,13 @@ export function evaluatePermission(event: PermissionEvaluation, policy: ToolPoli
       const search = typeof raw === "string" && raw !== "" ? raw : ".";
       // FileAccess expands `~` for the actual search root.
       if (!isReadAllowed(search, policy, true)) {
-        deny(event, denialReason(event.action, search, policy, false, true));
+        deny(event, denialReason(event.action, search, policy, false, true), policy);
       }
       return;
     }
     case "webfetch": {
       const denied = event.resources.find((resource) => !isWebfetchAllowed(resource, policy));
-      if (denied !== undefined) deny(event, `webfetch denied for ${denied}`);
+      if (denied !== undefined) deny(event, `webfetch denied for ${denied}`, policy);
       return;
     }
   }
@@ -483,6 +490,7 @@ export function guardToolInput(
             instructionLeak(target, policy, expandHome, mode, internal) === undefined
           : isWriteAllowed(target, policy, expandHome);
       if (!allowed) {
+        policy.onDeny?.(tool);
         throw new Error(
           `[opencode-sandbox] ${denialReason(tool, target, policy, tool !== "read", expandHome)}`
         );
@@ -495,6 +503,7 @@ export function guardToolInput(
       if (text === undefined) return;
       for (const target of patchTargets(text, mode)) {
         if (!isWriteAllowed(target, policy, expandHome)) {
+          policy.onDeny?.(tool);
           throw new Error(
             `[opencode-sandbox] ${denialReason(tool, target, policy, true, expandHome)}`
           );
@@ -512,6 +521,7 @@ export function guardToolInput(
           ? "."
           : (raw ?? ".");
       if (!isReadAllowed(search, policy, expandHome)) {
+        policy.onDeny?.(tool);
         throw new Error(
           `[opencode-sandbox] ${denialReason(tool, search, policy, false, expandHome)}`
         );
@@ -521,6 +531,7 @@ export function guardToolInput(
     case "webfetch": {
       const url = stringArg(args, "url");
       if (url !== undefined && !isWebfetchAllowed(url, policy)) {
+        policy.onDeny?.(tool);
         throw new Error(`[opencode-sandbox] webfetch denied: ${url} is not allowed`);
       }
       return;
@@ -532,7 +543,8 @@ export function createToolPolicy(
   layout: SandboxLayout,
   options: SandboxOptions,
   platform: string = process.platform,
-  resolveBase: string = layout.workspace
+  resolveBase: string = layout.workspace,
+  onDeny?: (action: string) => void
 ): ToolPolicy {
   const system = platform === "darwin" ? DARWIN_TOOL_READ : LINUX_SYSTEM_READ;
   const allowlist: string[] = [];
@@ -572,5 +584,6 @@ export function createToolPolicy(
     deniedPaths: layout.deniedPaths,
     webfetch,
     webfetchAllowlist: allowlist,
+    onDeny,
   };
 }

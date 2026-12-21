@@ -12,6 +12,14 @@ export interface SandboxOptions {
   /** Network access inside the sandbox. Default: deny. */
   network: NetworkMode;
   /**
+   * Host allowlist for shell network access (trusted policy only). Non-empty
+   * turns network access into an allowlist enforced by a host-side proxy:
+   * the sandbox gets no direct network and must use HTTP/CONNECT/SOCKS5
+   * through it. Each entry is `host`, `*.host` or `host:port`; default ports
+   * are 80 and 443. IP literals are rejected.
+   */
+  networkAllowlist: string[];
+  /**
    * enforce (default): refuse shell execution when the sandbox is
    * unavailable. permissive: run unsandboxed with a warning.
    */
@@ -29,7 +37,11 @@ export interface SandboxOptions {
    * webfetch. off: shell sandbox only.
    */
   toolGuard: ToolGuardMode;
-  /** Webfetch policy: allow all, or deny every request. Default: allow. */
+  /**
+   * Webfetch policy: allow all, or deny every request. Default: deny, aligned
+   * with the deny-by-default network policy. Set `webfetch: "allow"` (or a
+   * non-empty webfetchAllowlist) in the trusted policy to enable it.
+   */
   webfetch: WebFetchMode;
   /**
    * Hostnames allowed for webfetch. Empty means no host restriction; a
@@ -88,17 +100,20 @@ export interface LinuxProfileInput {
 export interface DarwinProfileInput extends LinuxProfileInput {
   /** Synthetic home inside the sandbox. */
   home: string;
+  /** Loopback port of the host allowlist proxy, when one is active. */
+  proxyPort?: number;
 }
 
 export const DEFAULT_OPTIONS: SandboxOptions = {
   network: "deny",
+  networkAllowlist: [],
   mode: "enforce",
   writablePaths: [],
   readablePaths: [],
   passEnv: [],
   shell: "/bin/bash",
   toolGuard: "enforce",
-  webfetch: "allow",
+  webfetch: "deny",
   webfetchAllowlist: [],
   deniedPaths: [],
   unsandboxedCommands: [],

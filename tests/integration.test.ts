@@ -289,6 +289,42 @@ describe("real sandbox integration", () => {
     }
   });
 
+  test("enforces a networkAllowlist through the host proxy", async () => {
+    if (!runnable) return;
+    const workspace = tempDir();
+    const server = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      fetch: () => new Response("allowlist-ok"),
+    });
+    const allow = await sandbox(workspace, {
+      networkAllowlist: [`localhost:${server.port}`],
+    });
+    try {
+      const proxied = await allow.run(
+        `/usr/bin/curl -fsS --max-time 5 http://localhost:${server.port}/ok`
+      );
+      expect(proxied.code).toBe(0);
+      expect(proxied.stdout).toBe("allowlist-ok");
+
+      // IP literals are outside the host allowlist policy and the proxy refuses them.
+      const ipLiteral = await allow.run(
+        `/usr/bin/curl -fsS --max-time 5 http://127.0.0.1:${server.port}/ok`
+      );
+      expect(ipLiteral.code).not.toBe(0);
+
+      // Without the proxy the sandbox cannot reach the host service directly.
+      const direct = await allow.run(
+        `/usr/bin/curl -fsS --noproxy '*' --max-time 3 http://127.0.0.1:${server.port}/ok`
+      );
+      expect(direct.code).not.toBe(0);
+    } finally {
+      allow.app.dispose();
+      server.stop(true);
+      fs.rmSync(workspace, { recursive: true, force: true });
+    }
+  });
+
   test("reaches HTTPS when network is allowed (DNS and TLS)", async () => {
     if (!runnable || process.env.SANDBOX_TEST_INTERNET !== "1") return;
     const workspace = tempDir();

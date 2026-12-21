@@ -54,6 +54,10 @@ const SENSITIVE_HOME_PATHS = [
   ".npmrc",
   ".netrc",
   ".git-credentials",
+  ".cargo/credentials",
+  ".cargo/credentials.toml",
+  ".cargo/config",
+  ".cargo/config.toml",
   "Library/Keychains",
 ];
 

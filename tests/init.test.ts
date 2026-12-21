@@ -16,7 +16,7 @@ import {
   writePolicyFile,
 } from "../scripts/init.ts";
 import { parseOptionsSafe } from "../src/options.ts";
-import { MAX_POLICY_BYTES } from "../src/policy.ts";
+import { MAX_POLICY_BYTES, projectPolicyPath } from "../src/policy.ts";
 
 function tempDir(prefix = "osb-init-"): string {
   return fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), prefix)));
@@ -118,6 +118,28 @@ describe("parseInitArgs", () => {
     expect(() => parseInitArgs(["--webfetch", "deny", "--webfetch-allow", "example.com"])).toThrow(
       "cannot be used"
     );
+    expect(() => parseInitArgs(["--network-allow", "127.0.0.1"])).toThrow("not a hostname");
+    expect(() => parseInitArgs(["--network-allow", "https://example.com"])).toThrow(
+      "not a hostname"
+    );
+    expect(() => parseInitArgs(["--preset", "ruby"])).toThrow("auto, node, python, rust or go");
+  });
+
+  test("parses network allowlist, presets and project mode", () => {
+    const args = parseInitArgs([
+      "init",
+      "--network-allow",
+      "Example.COM",
+      "--network-allow=*.npmjs.org:443",
+      "--preset",
+      "node",
+      "--preset",
+      "auto",
+      "--project",
+    ]);
+    expect(args.networkAllowlist).toEqual(["Example.COM", "*.npmjs.org:443"]);
+    expect(args.presets).toEqual(["node", "auto"]);
+    expect(args.project).toBe(true);
   });
 });
 
@@ -146,6 +168,31 @@ describe("policyFromArgs", () => {
       deniedPaths: [".env"],
     });
   });
+
+  test("normalizes network allowlist entries and expands presets", () => {
+    const f = fixture();
+    fs.writeFileSync(path.join(f.workspace, "package.json"), "{}\n");
+    try {
+      const args = parseInitArgs([
+        "--workspace",
+        f.workspace,
+        "--network-allow",
+        "Example.COM",
+        "--preset",
+        "node",
+      ]);
+      const policy = policyFromArgs(args);
+      expect(policy.networkAllowlist).toEqual([
+        "example.com",
+        "registry.npmjs.org",
+        "registry.yarnpkg.com",
+        "nodejs.org",
+      ]);
+      expect(policy).not.toHaveProperty("network");
+    } finally {
+      cleanup(f.root);
+    }
+  });
 });
 
 describe("validatePolicy", () => {
@@ -170,6 +217,22 @@ describe("validatePolicy", () => {
       expect(validated.warnings.join("\n")).toContain("network: allow");
       expect(validated.warnings.join("\n")).toContain("TOKEN");
       expect(validated.warnings.join("\n")).toContain("readablePaths");
+    } finally {
+      cleanup(f.root);
+    }
+  });
+
+  test("accepts a network allowlist and warns about the proxy boundary", () => {
+    const f = fixture();
+    try {
+      const validated = validatePolicy(
+        { networkAllowlist: ["registry.npmjs.org", "*.github.com:443"] },
+        f.workspace
+      );
+      expect(validated.warnings.join("\n")).toContain("host proxy");
+      expect(() => validatePolicy({ networkAllowlist: ["127.0.0.1"] }, f.workspace)).toThrow(
+        "not a hostname"
+      );
     } finally {
       cleanup(f.root);
     }
@@ -383,7 +446,7 @@ describe("runWizard", () => {
         "n",
         "cache",
         "y",
-        "allowlist",
+        "y",
         "example.com, *.github.com",
       ])
     );
@@ -393,14 +456,15 @@ describe("runWizard", () => {
       readablePaths: ["/tmp/c"],
       passEnv: ["TOKEN", "CI"],
       deniedPaths: ["cache"],
+      webfetch: "allow",
       webfetchAllowlist: ["example.com", "*.github.com"],
     });
   });
 
   test("rejects an empty webfetch allowlist", async () => {
-    await expect(
-      runWizard(fakeIO(["", "", "", "", "n", "", "y", "allowlist", ""]))
-    ).rejects.toThrow("at least one hostname");
+    await expect(runWizard(fakeIO(["", "", "", "", "n", "", "y", "y", ""]))).rejects.toThrow(
+      "at least one hostname"
+    );
   });
 });
 
@@ -428,6 +492,36 @@ describe("init CLI", () => {
       });
       expect(result.stderr).toContain("network: allow");
       expect(fs.existsSync(f.target)).toBe(false);
+    } finally {
+      cleanup(f.root);
+    }
+  });
+
+  test("writes and verifies a per-project policy with --project", () => {
+    const f = fixture();
+    try {
+      const result = cli(
+        [
+          "init",
+          "--workspace",
+          f.workspace,
+          "--project",
+          "--network-allow",
+          "Example.COM",
+          "--denied",
+          ".env",
+        ],
+        isolatedEnv(f)
+      );
+      expect(result.code).toBe(0);
+      const target = projectPolicyPath(f.workspace, isolatedEnv(f), "linux");
+      expect(result.stdout).toContain(`init: wrote ${target}`);
+      expect(JSON.parse(fs.readFileSync(target, "utf8"))).toEqual({
+        networkAllowlist: ["example.com"],
+        deniedPaths: [".env"],
+      });
+      expect(fs.statSync(target).mode & 0o777).toBe(0o600);
+      expect(result.stdout).toContain("network=allowlist(1)");
     } finally {
       cleanup(f.root);
     }

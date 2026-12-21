@@ -10,6 +10,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { normalizeUnsandboxedPattern } from "./escape.ts";
+import { normalizeNetworkPattern } from "./network.ts";
 import {
   DEFAULT_OPTIONS,
   type SandboxOptions,
@@ -157,6 +158,26 @@ export function parseOptionsSafe(raw: unknown, cwd: string): ParsedOptions {
     }
   }
 
+  const networkAllowlist = new Set<string>();
+  if (record.networkAllowlist !== undefined) {
+    present.add("networkAllowlist");
+    const entries = stringList(record.networkAllowlist);
+    if (entries === undefined) {
+      errors.push("networkAllowlist must be an array of hostnames");
+    } else {
+      for (const [index, value] of entries.entries()) {
+        const normalized = normalizeNetworkPattern(value);
+        if (normalized === undefined) {
+          // Do not echo the value: a malformed URL may contain a credential.
+          errors.push(`networkAllowlist entry ${index + 1} is not a hostname (host or host:port)`);
+          networkAllowlist.clear();
+          break;
+        }
+        networkAllowlist.add(normalized);
+      }
+    }
+  }
+
   let network = DEFAULT_OPTIONS.network;
   if (record.network !== undefined) {
     present.add("network");
@@ -220,7 +241,19 @@ export function parseOptionsSafe(raw: unknown, cwd: string): ParsedOptions {
     }
   }
 
-  if (toolGuard === "off" && (webfetch === "deny" || webfetchAllowlist.size > 0)) {
+  // A non-empty allowlist implies allowlisted webfetch unless webfetch is
+  // explicitly set (explicit deny with a list is rejected below by callers).
+  if (record.webfetch === undefined && webfetchAllowlist.size > 0) {
+    webfetch = "allow";
+  }
+  const webfetchConfigured =
+    record.webfetch !== undefined ||
+    (record.webfetchAllowlist !== undefined && webfetchAllowlist.size > 0);
+  if (
+    toolGuard === "off" &&
+    webfetchConfigured &&
+    (webfetch === "deny" || webfetchAllowlist.size > 0)
+  ) {
     errors.push('webfetch options require toolGuard: "enforce"');
     toolGuard = "enforce";
   }
@@ -228,6 +261,7 @@ export function parseOptionsSafe(raw: unknown, cwd: string): ParsedOptions {
   return {
     options: {
       network,
+      networkAllowlist: [...networkAllowlist],
       mode,
       writablePaths: [...writable],
       readablePaths: [...readable],
@@ -245,6 +279,27 @@ export function parseOptionsSafe(raw: unknown, cwd: string): ParsedOptions {
 }
 
 /** Strict form: throws when a security-sensitive option is malformed. */
+export type WebfetchGuardState = "policy" | "blocked" | "off" | "unavailable" | "enforce";
+
+/**
+ * Effective webfetch label for logs, audit and status. When the tool guard is
+ * not installed (off or unavailable), webfetch is unguarded regardless of the
+ * configured `webfetch` option.
+ */
+export function webfetchLabel(
+  options: Pick<SandboxOptions, "webfetch" | "webfetchAllowlist">,
+  guardState: WebfetchGuardState
+): string {
+  if (guardState === "policy" || guardState === "enforce") {
+    if (options.webfetch === "deny") return "deny";
+    if (options.webfetchAllowlist.length > 0)
+      return `allowlist(${options.webfetchAllowlist.length})`;
+    return "allow";
+  }
+  if (guardState === "blocked") return "blocked";
+  return "unguarded";
+}
+
 export function parseOptions(raw: unknown, cwd: string): SandboxOptions {
   const parsed = parseOptionsSafe(raw, cwd);
   if (parsed.errors.length > 0) throw new Error(parsed.errors.join("; "));

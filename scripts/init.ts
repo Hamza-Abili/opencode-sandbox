@@ -12,15 +12,18 @@
 import fs from "node:fs";
 import path from "node:path";
 import * as readline from "node:readline/promises";
+import { normalizeNetworkPattern } from "../src/network.ts";
 import { expandPath, parseOptionsSafe } from "../src/options.ts";
 import { canonicalTarget, contains } from "../src/path-utils.ts";
 import { resolveLayout } from "../src/paths.ts";
 import {
   MAX_POLICY_BYTES,
+  projectPolicyPath,
   type ResolvedPolicy,
   resolveEffectiveOptions,
   trustedPolicyPaths,
 } from "../src/policy.ts";
+import { applyPresets, isPresetName } from "../src/presets.ts";
 import { RESERVED_ENV } from "../src/types.ts";
 
 const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
@@ -34,10 +37,16 @@ widening settings.
 Options:
   --workspace DIR        Project used to validate relative paths (default: cwd)
   --network deny|allow   Sandbox network: deny (default) or allow
+  --network-allow HOST   Allow shell network only to HOST via the host proxy
+                         (host[:port] or *.host; repeatable)
+  --preset NAME          Add toolchain caches/registries: node, python, rust,
+                         go or auto (repeatable)
+  --project              Write a per-project trusted policy for --workspace
+                         instead of the global user policy
   --writable PATH        Extra read-write mount (repeatable)
   --readable PATH        Extra read-only mount (repeatable)
   --pass-env NAME        Environment variable to pass (repeatable)
-  --webfetch deny|allow  Webfetch policy
+  --webfetch deny|allow  Webfetch policy (default: deny; allow enables it)
   --webfetch-allow HOST  Restrict webfetch to hostnames (repeatable)
   --denied PATH          Hide a path from the sandbox (repeatable)
   --print                Print JSON to stdout instead of writing
@@ -47,17 +56,22 @@ Options:
 Examples:
   opencode-sandbox init
   opencode-sandbox init --network allow --writable ~/.cache/uv
-  opencode-sandbox init --webfetch deny --denied .env --print`;
+  opencode-sandbox init --preset node --network-allow registry.npmjs.org
+  opencode-sandbox init --project --preset auto
+  opencode-sandbox init --webfetch allow --webfetch-allow example.com --print`;
 
 export interface InitArgs {
   workspace: string;
   network?: "deny" | "allow";
+  networkAllowlist: string[];
   writablePaths: string[];
   readablePaths: string[];
   passEnv: string[];
   webfetch?: "allow" | "deny";
   webfetchAllowlist: string[];
   deniedPaths: string[];
+  presets: string[];
+  project: boolean;
   force: boolean;
   print: boolean;
   help: boolean;
@@ -101,11 +115,14 @@ function readOption(
 export function parseInitArgs(argv: readonly string[]): InitArgs {
   const args: InitArgs = {
     workspace: process.cwd(),
+    networkAllowlist: [],
     writablePaths: [],
     readablePaths: [],
     passEnv: [],
     webfetchAllowlist: [],
     deniedPaths: [],
+    presets: [],
+    project: false,
     force: false,
     print: false,
     help: false,
@@ -133,6 +150,10 @@ export function parseInitArgs(argv: readonly string[]): InitArgs {
         if (current !== name) throw new Error(`unknown option: ${current}`);
         args.print = true;
         break;
+      case "--project":
+        if (current !== name) throw new Error(`unknown option: ${current}`);
+        args.project = true;
+        break;
       case "--workspace": {
         const parsed = readOption(argv, index, "--workspace");
         args.workspace = parsed.value;
@@ -145,6 +166,26 @@ export function parseInitArgs(argv: readonly string[]): InitArgs {
           throw new Error("--network must be deny or allow");
         }
         args.network = parsed.value;
+        index = parsed.next;
+        break;
+      }
+      case "--network-allow": {
+        const parsed = readOption(argv, index, "--network-allow");
+        if (normalizeNetworkPattern(parsed.value) === undefined) {
+          throw new Error(
+            `--network-allow ${JSON.stringify(parsed.value)} is not a hostname (host or host:port)`
+          );
+        }
+        args.networkAllowlist.push(parsed.value);
+        index = parsed.next;
+        break;
+      }
+      case "--preset": {
+        const parsed = readOption(argv, index, "--preset");
+        if (parsed.value !== "auto" && !isPresetName(parsed.value)) {
+          throw new Error(`--preset must be auto, node, python, rust or go`);
+        }
+        args.presets.push(parsed.value);
         index = parsed.next;
         break;
       }
@@ -211,7 +252,22 @@ export function parseInitArgs(argv: readonly string[]): InitArgs {
 export function policyFromArgs(args: InitArgs): Record<string, unknown> {
   const policy: Record<string, unknown> = {};
   if (args.network !== undefined) policy.network = args.network;
-  if (args.writablePaths.length > 0) policy.writablePaths = unique(args.writablePaths);
+  const networkAllowlist = new Map<string, string>();
+  for (const entry of args.networkAllowlist) {
+    const normalized = normalizeNetworkPattern(entry);
+    if (normalized !== undefined) networkAllowlist.set(normalized, normalized);
+  }
+  const writable = [...args.writablePaths];
+  if (args.presets.length > 0) {
+    const preset = applyPresets(args.presets, args.workspace);
+    for (const target of preset.writablePaths) writable.push(target);
+    for (const entry of preset.networkAllowlist) {
+      const normalized = normalizeNetworkPattern(entry);
+      if (normalized !== undefined) networkAllowlist.set(normalized, normalized);
+    }
+  }
+  if (networkAllowlist.size > 0) policy.networkAllowlist = [...networkAllowlist.values()];
+  if (writable.length > 0) policy.writablePaths = unique(writable);
   if (args.readablePaths.length > 0) policy.readablePaths = unique(args.readablePaths);
   if (args.passEnv.length > 0) policy.passEnv = unique(args.passEnv);
   if (args.webfetch !== undefined) policy.webfetch = args.webfetch;
@@ -245,6 +301,8 @@ export function normalizeMountPaths(
 function hasConfig(args: InitArgs): boolean {
   return (
     args.network !== undefined ||
+    args.networkAllowlist.length > 0 ||
+    args.presets.length > 0 ||
     args.writablePaths.length > 0 ||
     args.readablePaths.length > 0 ||
     args.passEnv.length > 0 ||
@@ -321,8 +379,14 @@ export function validatePolicy(
   resolveLayout(workspace, parsed.options);
 
   const warnings: string[] = [];
-  if (parsed.options.network === "allow") {
+  if (parsed.options.network === "allow" && parsed.options.networkAllowlist.length === 0) {
     warnings.push("network: allow removes the sandbox network isolation");
+  }
+  if (parsed.options.networkAllowlist.length > 0) {
+    warnings.push(
+      `networkAllowlist routes shell traffic through the host proxy (${parsed.options.networkAllowlist.length} host pattern(s)); ` +
+        "HTTPS is authorized by the CONNECT hostname without TLS interception"
+    );
   }
   if (parsed.options.passEnv.length > 0) {
     warnings.push(
@@ -371,12 +435,14 @@ export function assertTargetOutsideWritable(
 }
 
 /** A written policy is only useful when the runtime actually loads it. */
-export function assertPolicyUsed(used: boolean, ignored: boolean): void {
+export function assertPolicyUsed(used: boolean, ignored: boolean, shadowed = false): void {
   if (used) return;
   throw new Error(
     ignored
       ? "policy was written but is not active: the system policy is invalid, so the user policy is ignored"
-      : "policy was written but is not active: the runtime would ignore the user policy"
+      : shadowed
+        ? "policy was written but is not active: a per-project policy is active for this workspace"
+        : "policy was written but is not active: the runtime would ignore the user policy"
   );
 }
 
@@ -515,18 +581,13 @@ export async function runWizard(io: WizardIO): Promise<Record<string, unknown>> 
   const allDenied = [...denied, ...extraDenied];
   if (allDenied.length > 0) policy.deniedPaths = allDenied;
 
-  if (await yesNo(io, "Restrict webfetch hostnames?", false)) {
-    const mode = (
-      await ask(io, "Deny all webfetch or allow only a hostname list? [deny/allowlist] ", "deny")
-    ).toLowerCase();
-    if (mode === "deny") {
-      policy.webfetch = "deny";
-    } else if (mode === "allowlist") {
+  // webfetch is denied by default; the wizard only offers enabling it.
+  if (await yesNo(io, "Enable webfetch?", false)) {
+    policy.webfetch = "allow";
+    if (await yesNo(io, "Restrict webfetch to a hostname allowlist?", false)) {
       const hosts = list(await ask(io, "Allowed hostnames (comma-separated): "));
       if (hosts.length === 0) throw new Error("at least one hostname is required");
       policy.webfetchAllowlist = hosts;
-    } else {
-      throw new Error(`invalid webfetch choice: ${mode}`);
     }
   }
 
@@ -557,13 +618,28 @@ export async function main(argv: readonly string[]): Promise<number> {
     console.error(`init: ${message(error)}`);
     return 1;
   }
+  if (args.presets.length > 0) {
+    try {
+      const preview = applyPresets(args.presets, args.workspace);
+      if (preview.applied.length === 0) {
+        console.warn("init: warning: preset auto detected no toolchain in the workspace");
+      }
+      for (const skipped of preview.skipped) {
+        console.warn(`init: warning: preset cache ${skipped} does not exist; skipped`);
+      }
+    } catch (error) {
+      console.error(`init: ${message(error)}`);
+      return 1;
+    }
+  }
 
   const interactive =
     !args.print &&
     !hasConfig(args) &&
+    !args.project &&
     process.stdin.isTTY === true &&
     process.stdout.isTTY === true;
-  if (!args.print && !hasConfig(args) && !interactive) {
+  if (!args.print && !hasConfig(args) && !args.project && !interactive) {
     console.error("init: no options and no interactive terminal; pass options or use --print.");
     console.error("Run `opencode-sandbox init --help` for usage.");
     return 2;
@@ -614,7 +690,7 @@ export async function main(argv: readonly string[]): Promise<number> {
       return 0;
     }
 
-    const target = trustedPolicyPaths().user;
+    const target = args.project ? projectPolicyPath(args.workspace) : trustedPolicyPaths().user;
     try {
       assertNotSystemPolicy(target, trustedPolicyPaths().system);
       assertTargetOutsideWritable(target, validated.writablePaths, args.workspace);
@@ -646,8 +722,12 @@ export async function main(argv: readonly string[]): Promise<number> {
       console.error(`init: wrote ${target} but could not verify it: ${message(error)}`);
       return 1;
     }
+    const network =
+      effective.options.networkAllowlist.length > 0
+        ? `allowlist(${effective.options.networkAllowlist.length})`
+        : effective.options.network;
     console.log(
-      `effective: network=${effective.options.network}, mode=${effective.options.mode}, ` +
+      `effective: network=${network}, mode=${effective.options.mode}, ` +
         `toolGuard=${effective.options.toolGuard}, webfetch=${effective.options.webfetch}, ` +
         `writable=${effective.options.writablePaths.length}, ` +
         `readable=${effective.options.readablePaths.length}, ` +
@@ -655,8 +735,9 @@ export async function main(argv: readonly string[]): Promise<number> {
         `denied=${effective.options.deniedPaths.length}`
     );
     for (const error of effective.errors) console.warn(`init: warning: policy: ${error}`);
+    const source = args.project ? effective.project : effective.user;
     try {
-      assertPolicyUsed(effective.user.used, effective.user.ignored);
+      assertPolicyUsed(source.used, source.ignored, source.shadowed);
     } catch (error) {
       console.error(`init: ${message(error)}`);
       return 1;

@@ -6,7 +6,10 @@
  * timeout, permissions and session history keep the original values.
  */
 
+import fs from "node:fs";
+import { audit } from "./audit.ts";
 import { matchesUnsandboxed } from "./escape.ts";
+import { webfetchLabel } from "./options.ts";
 import { resolveCwd, resolveLayout } from "./paths.ts";
 import {
   createToolPolicy,
@@ -87,6 +90,7 @@ async function unavailable(
       `[opencode-sandbox] ${reason}; mode=permissive, running shell commands unsandboxed`
     );
     trace("unavailable", { reason, mode: options.mode });
+    audit("unavailable", { mode: options.mode, stage: "unavailable" });
     return { dispose() {} };
   }
   return await failClosedAsync(ctx, reason, options.toolGuard === "enforce", permissionGuard);
@@ -164,6 +168,7 @@ export async function failClosedAsync(
     );
   }
   trace("blocked", { reason });
+  audit("blocked", { mode: "enforce", toolGuard: blockTools });
   return {
     dispose() {
       for (const dispose of disposers) dispose();
@@ -195,7 +200,9 @@ async function installToolGuard(
 
   if (ctx.permission !== undefined) {
     try {
-      const policy = createToolPolicy(layout, options, platform, resolveBase);
+      const policy = createToolPolicy(layout, options, platform, resolveBase, (action) => {
+        audit("tool_denied", { action });
+      });
       const registration = await ctx.permission.hook("evaluate", (event) => {
         evaluatePermission(event, policy);
       });
@@ -242,6 +249,12 @@ async function installToolGuard(
     "[opencode-sandbox] tool guard is enforced but no tool hook can block file tools; file tools remain unguarded"
   );
   return { state: "unavailable" };
+}
+
+export function networkLabel(options: SandboxOptions): string {
+  return options.networkAllowlist.length > 0
+    ? `allowlist(${options.networkAllowlist.length})`
+    : options.network;
 }
 
 export async function createSandbox(ctx: V2Context, options: SandboxOptions): Promise<SandboxApp> {
@@ -292,6 +305,7 @@ export async function createSandbox(ctx: V2Context, options: SandboxOptions): Pr
       console.warn(
         `[opencode-sandbox] ${reason}; mode=permissive, running shell commands unsandboxed`
       );
+      audit("unavailable", { mode: options.mode, stage: "runtime" });
       runtime?.dispose();
       runtime = undefined;
       for (const dispose of guardDisposers) dispose();
@@ -331,32 +345,40 @@ export async function createSandbox(ctx: V2Context, options: SandboxOptions): Pr
     const registration = await ctx.shell.hook("create.before", (event) => {
       const unsandboxed = matchesUnsandboxed(event.command, options.unsandboxedCommands);
       if (unsandboxed !== undefined) {
-        trace("unsandboxed", { patternIndex: options.unsandboxedCommands.indexOf(unsandboxed) });
+        const patternIndex = options.unsandboxedCommands.indexOf(unsandboxed);
+        trace("unsandboxed", { patternIndex });
+        audit("unsandboxed", { patternIndex });
         return;
       }
       // Fail here, before OpenCode spawns anything, with a readable reason.
       // The wrapper validates the real cwd again at execution time.
       const cwd = resolveCwd(layout, event.cwd);
       event.shell = prepared.runtime.wrapper;
-      trace("sandboxed", { cwd, network: options.network, platform });
+      trace("sandboxed", { cwd, network: networkLabel(options), platform });
+      audit("sandboxed", { platform });
     });
 
     const toolGuard = guard.state === "policy" ? "enforce" : guard.state;
-    const webfetch =
-      guard.state !== "policy"
-        ? guard.state === "blocked"
-          ? "blocked"
-          : "unguarded"
-        : options.webfetch === "deny"
-          ? "deny"
-          : options.webfetchAllowlist.length > 0
-            ? `allowlist(${options.webfetchAllowlist.length})`
-            : "allow";
+    const webfetch = webfetchLabel(options, guard.state);
     const wsl = wslName();
+    const network = networkLabel(options);
+
+    if (platform === "linux") {
+      const missing = layout.protectedPaths.filter((target) => !fs.existsSync(target));
+      if (missing.length > 0) {
+        console.warn(
+          `[opencode-sandbox] warning: ${missing.length} protected workspace path(s) do not exist yet; ` +
+            "bubblewrap cannot bind a missing path read-only, so a shell command can create them until " +
+            "they exist. The tool guard still denies file-tool writes; create the file/directory at setup " +
+            "to close the gap (see README, Linux missing paths)."
+        );
+        audit("protected_gaps", { platform, count: missing.length });
+      }
+    }
 
     console.log(
       `[opencode-sandbox] ready (platform=${platform}, sandbox=${platform === "linux" ? "bwrap" : "seatbelt"}, ` +
-        `network=${options.network}, mode=${options.mode}, toolGuard=${toolGuard}, ` +
+        `network=${network}, mode=${options.mode}, toolGuard=${toolGuard}, ` +
         `webfetch=${webfetch}, workspace=${layout.workspace}` +
         `${wsl === undefined ? "" : `, wsl=${wsl}`}, ` +
         `protected=${layout.protectedPaths.length}, denied=${layout.deniedPaths.length}, ` +
@@ -366,13 +388,26 @@ export async function createSandbox(ctx: V2Context, options: SandboxOptions): Pr
       platform,
       sandbox: platform === "linux" ? "bwrap" : "seatbelt",
       binary: prepared.runtime.binary,
-      network: options.network,
+      network,
+      networkAllowlist: options.networkAllowlist.length,
       mode: options.mode,
       toolGuard,
-      webfetch: options.webfetch,
+      webfetch,
       webfetchAllowlist: options.webfetchAllowlist.length,
       workspace: layout.workspace,
       wsl,
+      protectedPaths: layout.protectedPaths.length,
+      deniedPaths: layout.deniedPaths.length,
+      unsandboxedCommands: options.unsandboxedCommands.length,
+    });
+    audit("ready", {
+      platform,
+      sandbox: platform === "linux" ? "bwrap" : "seatbelt",
+      network,
+      networkAllowlist: options.networkAllowlist.length,
+      mode: options.mode,
+      toolGuard,
+      webfetch,
       protectedPaths: layout.protectedPaths.length,
       deniedPaths: layout.deniedPaths.length,
       unsandboxedCommands: options.unsandboxedCommands.length,

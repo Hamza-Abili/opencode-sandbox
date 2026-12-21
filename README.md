@@ -18,7 +18,10 @@ disable the sandbox. The workspace is writable, the system is read-only,
 default. **Fail-closed in enforce mode**: if the sandbox cannot be created,
 commands are refused — never silently run unsandboxed.
 
-Zero runtime dependencies. No helper daemon. No proxy. No SRT.
+Zero runtime dependencies. No helper daemon. No TLS interception. No SRT.
+When shell egress is genuinely needed, the trusted policy can name exact DNS
+hosts and a small host-side proxy enforces that list; direct network stays
+denied (see [Network allowlist](#network-allowlist)).
 
 Security policy comes from a **trusted file outside the workspace**. A
 repository's `opencode.json` can only tighten it, never set `network: "allow"`,
@@ -47,6 +50,7 @@ for its documented limitations.
 - [Install (OpenCode V1)](#install-opencode-v1)
 - [Trusted policy](#trusted-policy)
 - [Guided setup](#guided-setup)
+- [Network allowlist](#network-allowlist)
 - [What is sandboxed](#what-is-sandboxed)
 - [Tool guard (V2)](#tool-guard-v2)
 - [What is not sandboxed](#what-is-not-sandboxed)
@@ -55,6 +59,9 @@ for its documented limitations.
 - [Whole-process sandboxes](#whole-process-sandboxes-nono-openshell)
 - [Verification](#verification)
 - [Diagnostics](#diagnostics)
+- [Audit log](#audit-log)
+- [MCP servers](#mcp-servers)
+- [Enterprise and managed hosts](#enterprise-and-managed-hosts)
 - [Support](#support)
 
 ## Requirements
@@ -132,7 +139,7 @@ Restart OpenCode. On load the plugin logs:
 
 ```
 [opencode-sandbox] ready (platform=linux, sandbox=bwrap, network=deny, mode=enforce, toolGuard=enforce,
-webfetch=allow, workspace=/path/to/project, protected=14, denied=0, unsandboxed=0)
+webfetch=deny, workspace=/path/to/project, protected=14, denied=0, unsandboxed=0)
 ```
 
 If you run OpenCode inside WSL2, the same line adds `wsl=<distro>`.
@@ -177,8 +184,15 @@ Security-widening settings are read only from files outside the workspace:
 | Scope | Path |
 | --- | --- |
 | User | `$OPENCODE_CONFIG_DIR/opencode-sandbox.json`, or `$XDG_CONFIG_HOME/opencode/opencode-sandbox.json`, or `~/.config/opencode/opencode-sandbox.json` |
+| Project (optional) | `<config dir>/sandbox/projects/<sha256(realpath workspace)[0:16]>.json` |
 | System (Linux) | `/etc/opencode/opencode-sandbox.json` |
 | System (macOS) | `/Library/Application Support/opencode/opencode-sandbox.json` |
+
+The project file is selected by the canonical workspace path, not by a name a
+repository can choose. When it exists it **replaces** the user file for that
+workspace (it is not merged), and the system file still caps the result. A
+malformed project file fails safe to the secure defaults instead of falling
+back to a wider user file; `status` and `doctor` show which file is active.
 
 The system file must be root-owned; user and system files must not be
 group/world-writable or inside the workspace. Keep the user file outside paths
@@ -194,7 +208,8 @@ the precedence:
 
 ```
 defaults (deny network, enforce, cleared env)
-  → user trusted file        may widen
+  → project trusted file     replaces the user file for this workspace
+  → user trusted file        used when no project file applies
   → system trusted file      may only cap
   → plugin options           may only tighten
 ```
@@ -228,9 +243,20 @@ With no options on a TTY it runs a short wizard. Flags make it scriptable:
 
 ```bash
 bunx --bun @hamzaabili/opencode-sandbox init
-bunx --bun @hamzaabili/opencode-sandbox init --network allow --writable ~/.cache/uv
+bunx --bun @hamzaabili/opencode-sandbox init --preset auto
+bunx --bun @hamzaabili/opencode-sandbox init --network-allow registry.npmjs.org
+bunx --bun @hamzaabili/opencode-sandbox init --project --preset node
 bunx --bun @hamzaabili/opencode-sandbox init --webfetch deny --denied .env --print
 ```
+
+`--preset node|python|rust|go|auto` adds the toolchain's **existing** cache
+directories as writable mounts and its public registry hosts to
+`networkAllowlist`; `auto` detects toolchains from lockfiles and manifests.
+Missing caches are reported and skipped, never created. `--project` writes the
+per-project policy instead of the user file. `--network-allow HOST[:PORT]`
+adds a shell egress host (same syntax as `networkAllowlist`). The wizard asks
+whether to enable `webfetch` (denied by default) and whether to restrict it to
+a hostname list.
 
 `--print` writes the JSON to stdout without touching the config, so you can
 review it or adapt it into a root-owned system policy. `--workspace` selects
@@ -250,18 +276,25 @@ warning; tightening values (`network: "deny"`, `mode: "enforce"`,
 in the plugin entry. A symlinked `.git/hooks` directory must be replaced with a
 real directory; it is rejected at setup.
 
+From **0.5.0**, `webfetch` defaults to `"deny"` (was `"allow"`), and
+`networkAllowlist` is a trusted-only setting. Add `"webfetch": "allow"` (or a
+`webfetchAllowlist`) to your trusted file if you rely on `webfetch`. Existing
+`network: "allow"` keeps working; prefer `networkAllowlist` for narrow shell
+egress. See [docs/migration.md](docs/migration.md) for details.
+
 ### Options
 
 | Option | Type | Default | Meaning |
 | --- | --- | --- | --- |
-| `network` | `"deny" \| "allow"` | `"deny"` | `deny` removes the network namespace (Linux) / denies all network operations (macOS). `allow` shares the host network. There is intentionally no shell-network domain allowlist: a real one needs a TLS-intercepting proxy, which would add a dependency and a certificate authority to trust. `webfetchAllowlist` is a separate application-level hostname filter for the `webfetch` tool, not a proxy and not shell egress. |
+| `network` | `"deny" \| "allow"` | `"deny"` | `deny` removes the network namespace (Linux) / denies all network operations (macOS). `allow` shares the host network. Prefer `networkAllowlist` for narrow egress; it keeps direct network denied. `webfetchAllowlist` is a separate application-level filter for the `webfetch` tool, not shell egress. |
+| `networkAllowlist` | `string[]` | `[]` | DNS hostnames reachable through the host proxy. A non-empty list keeps direct network denied and routes the shell through the proxy. Entries are `host`, `*.host` or `host:port`; no port means 80 and 443; IP literals are rejected. See [Network allowlist](#network-allowlist). Trusted policy only. |
 | `mode` | `"enforce" \| "permissive"` | `"enforce"` | `enforce` refuses shell commands when the sandbox is unavailable. `permissive` runs shell commands unsandboxed with a warning. Explicit opt-out only. |
 | `writablePaths` | `string[]` | `[]` | Extra host paths read-write inside the sandbox. Must exist; canonicalised (symlinks resolved); `/`, the host home and its ancestors, credential directories and host system paths are rejected. A path cannot also be listed in `readablePaths`. |
 | `readablePaths` | `string[]` | `[]` | Extra host paths read-only inside the sandbox. Root, host home and ancestors are rejected; explicit credential/system paths are allowed read-only as a trust decision. A more specific readable path overrides a broader writable mount; the workspace and any path also listed as writable are rejected. |
 | `passEnv` | `string[]` | `[]` | Environment variables copied from the plugin process into the sandbox. Reserved keys (`HOME`, `PATH`, `TMPDIR`, `XDG_*`, …) cannot be overridden. |
 | `shell` | `string` | `/bin/bash` (or `/bin/sh`) | Absolute shell used **inside** the sandbox. |
 | `toolGuard` | `"enforce" \| "off"` | `"enforce"` | V2 in-process policy for file tools and `webfetch`. It reuses the same workspace, `writablePaths` and `readablePaths`, resolves symlinks and denies paths outside that policy. `off` disables the whole in-process layer; `webfetch: "deny"` and `webfetchAllowlist` then require `"enforce"` and are rejected. This is a policy layer, not an OS boundary; see [Tool guard](#tool-guard-v2). |
-| `webfetch` | `"allow" \| "deny"` | `"allow"` | `deny` blocks every `webfetch` call. Requires `toolGuard: "enforce"`. |
+| `webfetch` | `"allow" \| "deny"` | `"deny"` | `deny` blocks every `webfetch` call (default, matching the network policy). Set `"allow"` explicitly, or list hosts in `webfetchAllowlist` (a non-empty list implies allow). Requires `toolGuard: "enforce"`. |
 | `webfetchAllowlist` | `string[]` | `[]` | If non-empty, only these hostnames are allowed. `*.example.com` matches the apex and subdomains. The `webfetch` tool checks every redirect through the same hook on V2; `image_generate` checks only its initial image URL. Requires `toolGuard: "enforce"`. |
 | `deniedPaths` | `string[]` | `[]` | Paths hidden from the sandbox. Existing files are masked (including files in system roots such as `/etc/hosts`), existing directories become empty tmpfs mounts (writes there are ephemeral), and the tool guard denies reads and writes, including missing paths resolved through the nearest existing ancestor and broken final symlink targets. Relative paths resolve against the workspace. On Linux a missing or broken target cannot be masked until it exists; the tool guard still denies it. Trusted policy only. |
 | `unsandboxedCommands` | `string[]` | `[]` | Exact commands or `prefix *` patterns that run outside the sandbox. A `prefix *` pattern authorizes **all arguments** of that command, and the command runs with the host environment and cwd; keep entries exact where possible. The matcher rejects `;`, `&`, `\|`, backtick, `$`, `(`, `)`, `<`, `>`, and newlines, so an entry cannot authorize a chained command. Logged in `OSB_TRACE` by pattern index. Trusted policy only. |
@@ -289,6 +322,46 @@ workspace read-only. The same path cannot be both writable and readable, and
 the workspace cannot be listed as readable; such a configuration is rejected
 at setup.
 
+## Network allowlist
+
+`network` stays `"deny"` by default. If a project needs package registries or
+an internal API, the trusted policy can name exact DNS hosts instead of
+opening the whole network:
+
+```json
+{
+  "networkAllowlist": ["registry.npmjs.org", "*.github.com", "localhost:8080"]
+}
+```
+
+A non-empty list keeps direct egress denied. The host OpenCode process runs a
+small HTTP/CONNECT + SOCKS5 proxy (Node built-ins, no dependencies) and the
+sandbox may reach only that proxy:
+
+- **Linux**: the proxy listens on a `0600` Unix socket mounted into the network
+  namespace. A tiny bridge inside the sandbox listens on loopback and sets
+  `HTTP_PROXY`, `HTTPS_PROXY` and `ALL_PROXY` for the command, clearing
+  `NO_PROXY` so direct egress cannot bypass the proxy. It reuses the OpenCode
+  runtime; a compiled OpenCode binary is invoked with `BUN_BE_BUN=1`.
+- **macOS**: the proxy listens on loopback and Seatbelt allows only that
+  outbound connection.
+
+Rule syntax:
+
+- `host` matches exactly; `*.host` matches the apex and every subdomain.
+- no port means **80 and 443**; `host:port` matches only that port.
+- IP literals, wildcard-only entries and URLs are rejected. Use `localhost`
+  for loopback. A malformed list fails closed at setup.
+
+This is a DNS host policy, not a TLS-intercepting proxy: HTTPS is authorized
+from the CONNECT host and port, and the certificate is still the real
+server's. It does not inspect paths, methods or payloads, and it does not
+defend against DNS rebinding or a hostname that resolves to an internal
+address. Treat it as an egress **scope** limit, not a data-loss-prevention
+boundary. Programs that ignore proxy environment variables fail closed
+because direct network is denied; use `network: "allow"` from the trusted
+policy only when a tool cannot be made proxy-aware.
+
 ## What is sandboxed
 
 - **All shell-service commands on V2**: the agent's `shell` tool and the
@@ -312,7 +385,9 @@ at setup.
 - **Process**: `--unshare-all`, `--cap-drop ALL`, `--die-with-parent`,
   `--new-session` (Linux); Seatbelt confinement is inherited by every child
   (macOS).
-- **Network**: denied by default.
+- **Network**: denied by default. A trusted `networkAllowlist` keeps direct
+  egress denied and allows only the named hosts through the host proxy
+  (see [Network allowlist](#network-allowlist)).
 - **Workspace config**: `.opencode`, `opencode.json`, `opencode.jsonc`,
   `.claude`, `.agents`, `.git/config`, `.git/config.worktree`, `.git/hooks`,
   `.git/info/attributes`, `.git/modules`, `.git/worktrees`, `.gitmodules`, `.gitattributes` and
@@ -395,8 +470,10 @@ generation and non-shell subprocesses remain outside. On V1 the guard is
 best-effort: `tool.execute.before` checks file arguments (including
 `apply_patch`) and the initial `webfetch` URL, but V1 has no redirect hook.
 
-`webfetch` defaults to `"allow"`. Set `"deny"` or a non-empty
-`webfetchAllowlist` when exfiltration through an allowed tool is in scope.
+`webfetch` defaults to `"deny"`, matching the shell network default. Set
+`"allow"` explicitly, or use a non-empty `webfetchAllowlist` to allow only
+named hosts. A repository config can tighten these values but cannot widen
+them.
 
 Set `toolGuard: "off"` in the trusted policy to keep the 0.1 behavior (shell
 sandbox only). A repository config cannot turn the guard off. If a supported
@@ -412,12 +489,14 @@ skips the guard only when the shell sandbox itself cannot be installed.
 
 - MCP servers, LSP servers, formatters, `websearch`, the image-generation
   provider call, subagents' non-shell/non-file tools and any process that does
-  not go through the shell service. Local image inputs and image URLs go
-  through the same `read`/`webfetch` checks, but `image_generate` redirects
-  are not re-checked per hop. Shell commands run by a subagent still go
-  through the same shell service and are sandboxed. File tools are
-  policy-guarded on V2, not OS-sandboxed; OpenCode's own permission system
-  remains an additional control.
+  not go through the shell service. A **local stdio MCP server** can be
+  wrapped explicitly with `opencode-sandbox mcp -- <command>` so it runs
+  through the same OS sandbox and trusted policy (see [MCP servers](#mcp-servers)).
+  Local image inputs and image URLs go through the same `read`/`webfetch`
+  checks, but `image_generate` redirects are not re-checked per hop. Shell
+  commands run by a subagent still go through the same shell service and are
+  sandboxed. File tools are policy-guarded on V2, not OS-sandboxed; OpenCode's
+  own permission system remains an additional control.
 - The kernel: this is isolation, not virtualization.
 - The workspace contents: a malicious `package.json` script is sandboxed when
   it runs through the shell, but the files themselves are trusted input.
@@ -449,7 +528,7 @@ skips the guard only when the shell sandbox itself cannot be installed.
   browser). There is no browser-specific switch. Run browser tests outside
   OpenCode, or accept the wider boundary of `mode: "permissive"` or a trusted
   `unsandboxedCommands` entry (exact command or `prefix *`, which authorizes
-  every argument).
+  every argument). See [Recipes](docs/recipes.md#browser-tests-on-macos).
 - When OpenCode is opened in a **subdirectory** of a repository, sibling
   submodules outside that subdirectory are repository content the sandbox cannot
   write; they are not individually protected and remain trusted-repository
@@ -484,23 +563,25 @@ skips the guard only when the shell sandbox itself cannot be installed.
 
 ## Why this one
 
-| | opencode-sandbox (V1) | this plugin |
+| | [isanchez31/opencode-sandbox](https://github.com/isanchez31/opencode-sandbox-plugin) | this plugin |
 | --- | --- | --- |
-| OpenCode V2 | ❌ ([#91](https://github.com/isanchez31/opencode-sandbox-plugin/issues/91)) | ✅ native `ctx.shell.hook` |
+| OpenCode V2 | ✅ via SRT (>=2.2.6) | ✅ native `ctx.shell.hook` |
 | OpenCode V1 | ✅ | ✅ legacy adapter |
 | Runtime dependencies | `@anthropic-ai/sandbox-runtime` | **zero** |
 | Linux engine | bwrap via SRT | bwrap directly |
 | macOS engine | Seatbelt via SRT | Seatbelt profile generated natively |
-| V2 permissions/history | n/a | original command preserved |
-| Network | proxy + domain allowlist | deny or allow (no proxy) |
-| Policy trust | project config can weaken it | trusted file outside the workspace; project config only tightens |
-| Workspace config | writable | `.opencode`, `opencode.json`, Git hooks/config, `.envrc` read-only |
-| Secret paths | deny list | masked `deniedPaths` + tool-guard denial |
-| Defaults | permissive/enforce modes | fail-closed, network denied, env cleared |
+| V2 permissions/history | original command preserved | original command preserved |
+| Network | deny-by-default proxy allowlist, optional TLS termination | deny/allow + optional DNS host proxy allowlist (no TLS interception) |
+| Policy trust | project config can weaken it | trusted files outside the workspace; project config only tightens |
+| File tools | not sandboxed | V2 in-process policy guard |
+| Workspace config | `.git/hooks`/`.git/config` read-only | `.opencode`, `opencode.json`, `.claude`, `.agents`, Git hooks/config, `.envrc` read-only |
+| Secret paths | deny-read list | masked `deniedPaths` + tool-guard denial |
+| Defaults | `permissive` mode | fail-closed `enforce`, network denied, env cleared |
 
 The project deliberately stays small: the shell is OS-sandboxed, file tools and
-`webfetch` get a boundary policy in the server process, and there is no
-management UI, proxy, credential vault or container runtime.
+`webfetch` get a boundary policy in the server process, shell egress can be
+narrowed to named hosts through a small non-intercepting proxy, and there is no
+management UI, TLS-terminating proxy, credential vault or container runtime.
 
 ## OpenCode sandbox without Docker
 
@@ -558,18 +639,25 @@ surfaces that are not the sandbox itself:
   file can; malformed/unsafe policy files are ignored in favour of defaults.
 - Workspace hardening: `.opencode`, `opencode.json`, Git hooks/config and
   `.envrc` are read-only; `deniedPaths` are hidden; normal writes still work.
+- Network allowlist: a real HTTP server through the host proxy, allowed and
+  denied hosts, HTTP forward, CONNECT, SOCKS5, Unix-socket and TCP endpoints,
+  IP-literal rejection and a real bwrap run that proves direct egress stays
+  denied.
+- MCP wrapper: a stdio server runs inside the real sandbox with protocol-clean
+  stdout and the trusted proxy environment injected.
 - Live smoke: an ephemeral `opencode serve` runs a real shell command through the
   V2 hook, asserts the tool guard is registered and history kept the original
   command, verifies a host-home secret and the server password stay outside
   the sandbox, and checks protected/denied paths with a hostile project config.
 - Unit tests: profile construction, path validation (root/home/symlink
-  escapes), option parsing, policy precedence, unsandboxed patterns, tool
-  policy (symlink escapes, mount policy, webfetch allowlist), fail-closed
-  paths, V1 adapter and idempotence.
+  escapes), option parsing, policy precedence (user, project, system cap),
+  unsandboxed patterns, tool policy (symlink escapes, mount policy, webfetch
+  allowlist), audit redaction/rotation, presets, CLI commands, fail-closed
+  paths, V1 adapter, deterministic property checks and idempotence.
 
 ```bash
 bun install
-bun run ci      # biome + tsc + 248 tests (real sandbox integration included)
+bun run ci      # biome + tsc + 298 tests (real sandbox integration included)
 bun run smoke   # live OpenCode 2.x shell + boundary check (OPENCODE_BIN to override)
 bun run doctor  # non-destructive policy/bwrap/Seatbelt/WSL diagnostics
 bun run compat  # ci + smoke; the daily upstream-watch runs this before moving the tested-on anchor
@@ -604,6 +692,73 @@ environment variable names but not `unsandboxedCommands` values. When the user
 policy is absent, the human output points at
 `bunx --bun @hamzaabili/opencode-sandbox init`.
 
+Two more commands inspect the live policy without probing:
+
+```bash
+bunx --bun @hamzaabili/opencode-sandbox status            # active policy, layout, gaps
+bunx --bun @hamzaabili/opencode-sandbox status --json
+bunx --bun @hamzaabili/opencode-sandbox log --limit 50    # redacted audit events
+bunx --bun @hamzaabili/opencode-sandbox log --json
+```
+
+`status` shows which policy file is active (`active`, `shadowed`, `ignored`,
+`invalid`, `absent`), the effective network mode and allowlist, the mount
+counts and protected paths that do not exist yet. `log` reads the audit file
+described below; `--raw` prints the JSONL lines unchanged.
+
+## Audit log
+
+The plugin writes a best-effort, redacted JSONL audit log outside the
+workspace:
+
+- default `$XDG_STATE_HOME/opencode-sandbox/audit.jsonl`, falling back to
+  `~/.local/state/opencode-sandbox/audit.jsonl`;
+- mode `0600`, directory `0700`, rotated at about 2 MB to `audit.jsonl.1`;
+- `OPENCODE_SANDBOX_AUDIT=0` disables it, `OPENCODE_SANDBOX_AUDIT_FILE`
+  overrides the path.
+
+Events cover sandbox readiness/unavailability, commands sandboxed or run
+unsandboxed, tool-guard denials and missing protected paths. Redaction is
+structural: event names, platform, policy counts, tool action names and
+refusal kinds only. Command text, URLs, environment values, file contents and
+credentials are never written. A failure to write the log never blocks or
+changes a sandbox decision.
+
+## MCP servers
+
+Local stdio MCP servers run outside OpenCode's shell service. To put one
+inside the same boundary, start it through the CLI wrapper:
+
+```jsonc
+{
+  "mcp": {
+    "filesystem": {
+      "type": "local",
+      "command": [
+        "bunx", "--bun", "@hamzaabili/opencode-sandbox", "mcp", "--workspace", "/path/to/project", "--",
+        "npx", "-y", "@modelcontextprotocol/server-filesystem", "."
+      ]
+    }
+  }
+}
+```
+
+The wrapper resolves the trusted policy for `--workspace`, builds the same
+bwrap/Seatbelt sandbox and proxy, and passes stdin/stdout through unchanged.
+Diagnostics go to stderr only, so the MCP protocol stays clean. It fails
+closed: if the sandbox cannot be built, the server is not started. Remote
+(HTTP/SSE) MCP servers and LSP servers are still outside; use a whole-process
+sandbox for those.
+
+## Enterprise and managed hosts
+
+A root-owned system policy is the administrator baseline; project files and
+the user file can only narrow it. `status --json` and `doctor --json` are
+suitable for fleet checks, and the audit log records refusals without command
+text. See [docs/enterprise.md](docs/enterprise.md) for a deployment pattern,
+[Recipes](docs/recipes.md) for allowlists and MCP examples, and
+[Migration](docs/migration.md) for the 0.5 behavior changes.
+
 ## Other OpenCode plugins by the same author
 
 Same constraints: MIT, zero runtime dependencies, OpenCode V1 + V2.
@@ -631,7 +786,10 @@ Same constraints: MIT, zero runtime dependencies, OpenCode V1 + V2.
 src/
   app.ts        V2 shell hook, fail-closed paths
   legacy.ts     V1 adapter (documented caveat)
-  policy.ts     trusted policy file, precedence and audit warnings
+  policy.ts     trusted policy files (user/project/system), precedence
+  audit.ts      redacted JSONL audit log
+  network.ts    host allowlist proxy and Linux proxy bridge
+  presets.ts    toolchain presets for `init`
   protected.ts  OpenCode/Git workspace paths that must stay read-only
   escape.ts     trusted unsandboxed command patterns
   mounts.ts     deterministic broad-to-narrow mount plan
@@ -653,9 +811,11 @@ src/
 
 ```
 scripts/
-  cli.ts        command router (doctor, init)
+  cli.ts        command router (doctor, init, status, log, mcp)
   doctor.ts     non-destructive diagnostics
-  init.ts       trusted-policy generator (wizard or flags)
+  init.ts       trusted-policy generator (wizard, flags, presets)
+  ops.ts        status and audit-log commands
+  mcp.ts        run a stdio MCP server inside the sandbox
   smoke.ts      live OpenCode smoke test
 ```
 

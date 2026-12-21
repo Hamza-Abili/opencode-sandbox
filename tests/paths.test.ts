@@ -213,6 +213,30 @@ describe("resolveLayout", () => {
     }
   });
 
+  test("rejects a writable ~/.cargo root when Cargo config or credentials exist", () => {
+    const home = tempDir("osb-home-");
+    const workspace = path.join(home, "project");
+    fs.mkdirSync(workspace);
+    const cargo = path.join(home, ".cargo");
+    const registry = path.join(cargo, "registry");
+    fs.mkdirSync(registry, { recursive: true });
+    fs.writeFileSync(path.join(cargo, "config.toml"), "");
+    try {
+      expect(() =>
+        resolveLayout(workspace, { writablePaths: [cargo], readablePaths: [] }, home)
+      ).toThrow(/credential directory/);
+      // Cache children remain allowed: they do not overlap the config file.
+      const layout = resolveLayout(
+        workspace,
+        { writablePaths: [registry], readablePaths: [] },
+        home
+      );
+      expect(layout.writablePaths).toEqual([fs.realpathSync.native(registry)]);
+    } finally {
+      fs.rmSync(home, { recursive: true, force: true });
+    }
+  });
+
   test("rejects missing mounts instead of silently skipping them", () => {
     withDir((workspace) => {
       expect(() =>

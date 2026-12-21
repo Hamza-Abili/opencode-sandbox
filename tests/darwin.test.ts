@@ -85,6 +85,29 @@ describe("buildDarwinProfile", () => {
     }
   });
 
+  test("allows only the loopback allowlist proxy when proxyPort is set", () => {
+    const dir = tempDir();
+    const home = tempDir("osb-home-");
+    try {
+      const profile = buildDarwinProfile(inputFor(dir, home, { proxyPort: 43210 }));
+      expect(profile).toContain('(allow network-bind (local ip "localhost:*"))');
+      expect(profile).toContain('(allow network-outbound (remote ip "localhost:43210"))');
+      expect(profile).not.toContain("(allow network*)");
+      expect(profile).toContain('(global-name "com.apple.trustd")');
+      expect(profile).not.toContain('(global-name "com.apple.dnssd.service")');
+      expect(profile).not.toContain('(global-name "com.apple.networkd")');
+
+      const env = darwinEnvironment(inputFor(dir, home, { proxyPort: 43210 }));
+      expect(env.HTTP_PROXY).toBe("http://127.0.0.1:43210");
+      expect(env.HTTPS_PROXY).toBe("http://127.0.0.1:43210");
+      expect(env.ALL_PROXY).toBe("socks5h://127.0.0.1:43210");
+      expect(env.NO_PROXY).toBeUndefined();
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+      fs.rmSync(home, { recursive: true, force: true });
+    }
+  });
+
   test("adds network and DNS/TLS services only when allowed", () => {
     const dir = tempDir();
     const home = tempDir("osb-home-");

@@ -1,5 +1,53 @@
 # Changelog
 
+## 0.5.0 — shell egress allowlist, per-project policy, audit and MCP
+
+- **Shell network allowlist.** `networkAllowlist` in the trusted policy keeps
+  direct network denied and routes the shell through a small zero-dependency
+  host proxy (HTTP forward, CONNECT and SOCKS5) allowing only the listed DNS
+  host[:port] rules. Linux uses a `0600` Unix socket and an in-sandbox
+  loopback bridge; macOS uses loopback with a Seatbelt rule limited to the
+  proxy port. Wildcards match the apex and subdomains; no port means 80/443;
+  IP literals and malformed entries are rejected fail-closed. The proxy does
+  not intercept TLS and does not defend against DNS rebinding; docs state that
+  scope honestly.
+- **`webfetch` denied by default.** The tool-guard `webfetch` default changes
+  from `"allow"` to `"deny"` to match the shell network default. A non-empty
+  `webfetchAllowlist` implies allow unless `webfetch` is explicitly set. See
+  `docs/migration.md`.
+- **Per-project trusted policy.** Optional
+  `<config dir>/sandbox/projects/<workspace-hash>.json`, written by
+  `init --project`, replaces the user file for that workspace (not merged) and
+  is still capped by the system policy. A malformed project file fails safe to
+  defaults; `status`/`doctor` show active, shadowed, ignored, invalid or
+  absent per scope.
+- **Redacted audit log.** Best-effort JSONL at
+  `$XDG_STATE_HOME/opencode-sandbox/audit.jsonl` (mode `0600`, rotated near
+  2 MB, `OPENCODE_SANDBOX_AUDIT=0` disables, `OPENCODE_SANDBOX_AUDIT_FILE`
+  overrides). Records lifecycle, sandboxed/unsandboxed execution, tool-guard
+  denials and missing protected paths without command text, URLs or
+  environment values.
+- **CLI.** New `status` (effective policy, layout and gaps, `--json`), `log`
+  (read the audit log; `--json`, `--raw`, `--limit`) and `mcp` (run a local
+  stdio MCP server inside the sandbox with protocol-clean stdout and
+  fail-closed startup). `doctor` now reports the active project policy,
+  allowlist summary and protected-path gaps.
+- **`init` improvements.** `--preset node|python|rust|go|auto` adds existing
+  toolchain caches as writable mounts and public registry hosts to
+  `networkAllowlist`; `--network-allow HOST[:PORT]` adds an egress host;
+  `--project` writes the per-project policy. The wizard now asks whether to
+  enable `webfetch` (denied by default).
+- **Linux missing-path warnings.** Startup logs warn which protected paths do
+  not exist yet (bwrap cannot bind missing paths read-only), and `status`
+  lists them.
+- **Docs.** README documents the allowlist, audit log, MCP wrapper, presets and
+  the new commands; added `docs/enterprise.md`, `docs/recipes.md` and
+  `docs/migration.md`; corrected the comparison table (isanchez31's plugin now
+  supports V2 >=2.2.6 via SRT). SECURITY updated for the new surfaces.
+- **Tests.** 298 tests, including proxy HTTP/CONNECT/SOCKS5/Unix/TCP tests,
+  real-bwrap allowlist and MCP integration, policy/project-file tests, audit
+  redaction/rotation, presets, CLI and deterministic property checks.
+
 ## 0.4.1 — browser limits on macOS
 
 - **Documented macOS browser limits.** README and SECURITY now state that the

@@ -14,8 +14,11 @@
  * matters.
  */
 
-import { isShellTool } from "./app.ts";
+import fs from "node:fs";
+import { isShellTool, networkLabel } from "./app.ts";
+import { audit } from "./audit.ts";
 import { matchesUnsandboxed } from "./escape.ts";
+import { webfetchLabel } from "./options.ts";
 import { resolveCwd, resolveLayout } from "./paths.ts";
 import { logPolicy, resolveEffectiveOptions } from "./policy.ts";
 import { shellQuote } from "./quote.ts";
@@ -131,7 +134,9 @@ export async function createLegacyServer(
   let policyError: string | undefined;
   if (options.toolGuard === "enforce") {
     try {
-      policy = createToolPolicy(layout, options);
+      policy = createToolPolicy(layout, options, process.platform, layout.workspace, (action) => {
+        audit("tool_denied", { action, generation: "v1" });
+      });
     } catch (error) {
       policyError = error instanceof Error ? error.message : String(error);
       console.error(`[opencode-sandbox] cannot build the tool policy: ${policyError}`);
@@ -167,9 +172,9 @@ export async function createLegacyServer(
         }
         const unsandboxed = matchesUnsandboxed(args.command, options.unsandboxedCommands);
         if (unsandboxed !== undefined) {
-          trace("unsandboxed-v1", {
-            patternIndex: options.unsandboxedCommands.indexOf(unsandboxed),
-          });
+          const patternIndex = options.unsandboxedCommands.indexOf(unsandboxed);
+          trace("unsandboxed-v1", { patternIndex });
+          audit("unsandboxed", { patternIndex, generation: "v1" });
           remember(toolInput.callID, args.command);
           return;
         }
@@ -179,6 +184,7 @@ export async function createLegacyServer(
         record.command = wrapped;
         remember(toolInput.callID, wrapped);
         trace("sandboxed-v1", { tool: toolInput.tool, workdir: args.workdir });
+        audit("sandboxed", { generation: "v1" });
         return;
       }
       if (policy !== undefined) {
@@ -198,22 +204,31 @@ export async function createLegacyServer(
 
   const toolGuardLabel =
     policy !== undefined ? "enforce" : policyError !== undefined ? "blocked" : options.toolGuard;
-  const webfetchLabel =
-    policy !== undefined
-      ? options.webfetch === "deny"
-        ? "deny"
-        : options.webfetchAllowlist.length > 0
-          ? `allowlist(${options.webfetchAllowlist.length})`
-          : "allow"
-      : policyError !== undefined
-        ? "blocked"
-        : "unguarded";
+  const webfetch = webfetchLabel(
+    options,
+    policy !== undefined ? "enforce" : policyError !== undefined ? "blocked" : "off"
+  );
   const wsl = wslName();
+  const network = networkLabel(options);
+  if (process.platform === "linux") {
+    const missing = layout.protectedPaths.filter((target) => !fs.existsSync(target));
+    if (missing.length > 0) {
+      console.warn(
+        `[opencode-sandbox] warning: ${missing.length} protected workspace path(s) do not exist yet; ` +
+          "bubblewrap cannot bind a missing path read-only (see README, Linux missing paths)."
+      );
+      audit("protected_gaps", {
+        platform: process.platform,
+        count: missing.length,
+        generation: "v1",
+      });
+    }
+  }
   console.log(
     `[opencode-sandbox] ready v1 (platform=${process.platform}, ` +
       `sandbox=${process.platform === "linux" ? "bwrap" : "seatbelt"}, ` +
-      `network=${options.network}, mode=${options.mode}, toolGuard=${toolGuardLabel}, ` +
-      `webfetch=${webfetchLabel}, workspace=${layout.workspace}` +
+      `network=${network}, mode=${options.mode}, toolGuard=${toolGuardLabel}, ` +
+      `webfetch=${webfetch}, workspace=${layout.workspace}` +
       `${wsl === undefined ? "" : `, wsl=${wsl}`}, ` +
       `protected=${layout.protectedPaths.length}, denied=${layout.deniedPaths.length}, ` +
       `unsandboxed=${options.unsandboxedCommands.length})`
@@ -221,15 +236,29 @@ export async function createLegacyServer(
   trace("ready-v1", {
     platform: process.platform,
     binary: prepared.runtime.binary,
-    network: options.network,
+    network,
+    networkAllowlist: options.networkAllowlist.length,
     mode: options.mode,
     toolGuard: toolGuardLabel,
-    webfetch: webfetchLabel,
+    webfetch,
     webfetchAllowlist: options.webfetchAllowlist.length,
     workspace: layout.workspace,
     protectedPaths: layout.protectedPaths.length,
     deniedPaths: layout.deniedPaths.length,
     unsandboxedCommands: options.unsandboxedCommands.length,
+  });
+  audit("ready", {
+    platform: process.platform,
+    sandbox: process.platform === "linux" ? "bwrap" : "seatbelt",
+    network,
+    networkAllowlist: options.networkAllowlist.length,
+    mode: options.mode,
+    toolGuard: toolGuardLabel,
+    webfetch,
+    protectedPaths: layout.protectedPaths.length,
+    deniedPaths: layout.deniedPaths.length,
+    unsandboxedCommands: options.unsandboxedCommands.length,
+    generation: "v1",
   });
   return hooks;
 }

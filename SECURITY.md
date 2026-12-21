@@ -13,20 +13,25 @@ The product **is** the boundary. Treat every claim here as load-bearing.
   Provider tokens and host secrets do not reach commands unless the user
   explicitly passes them.
 - **Trusted policy outside the workspace.** Security-widening settings
-  (`network: "allow"`, `mode: "permissive"`, `toolGuard: "off"`,
-  `writablePaths`, `readablePaths`, `passEnv`, `shell`, `deniedPaths`,
-  `unsandboxedCommands`) are read only from
+  (`network: "allow"`, `networkAllowlist`, `mode: "permissive"`,
+  `toolGuard: "off"`, `writablePaths`, `readablePaths`, `passEnv`, `shell`,
+  `deniedPaths`, `unsandboxedCommands`, `webfetch`) are read only from
   `$OPENCODE_CONFIG_DIR/opencode-sandbox.json` (default
-  `~/.config/opencode/opencode-sandbox.json`) or the root-owned system file.
-  A repository's `opencode.json` can only tighten the result. Trusted files
+  `~/.config/opencode/opencode-sandbox.json`), an optional per-project file at
+  `<config dir>/sandbox/projects/<sha256(realpath workspace)[0:16]>.json`
+  (selected by canonical workspace path, not by repository-chosen name), or
+  the root-owned system file. A project file replaces the user file for that
+  workspace and is still capped by the system file; a malformed project file
+  fails safe to defaults instead of falling back to the user file. A
+  repository's `opencode.json` can only tighten the result. Trusted files
   that are invalid JSON, contain unknown keys, are group/world-writable, are
   owned by another user, or live inside the workspace are ignored in favour of
-  the secure defaults. Keep the user file outside sandbox-writable temp
-  directories (on macOS, not under `/tmp` or `/var/folders`); the default
+  the secure defaults. Keep the user/project files outside sandbox-writable
+  temp directories (on macOS, not under `/tmp` or `/var/folders`); the default
   `~/.config/opencode` is outside the sandbox. If the **system** file is
-  present but invalid, the user file is ignored too, so an administrator typo
-  cannot remove the cap. The system file is a complete baseline that caps the
-  user file.
+  present but invalid, the user and project files are ignored too, so an
+  administrator typo cannot remove the cap. The system file is a complete
+  baseline that caps lower layers.
 - **Protected workspace config.** A sandboxed command can write the workspace
   but not the files a host process executes later: `.opencode`,
   `opencode.json`, `opencode.jsonc`, `.claude`, `.agents`, `.git/config`,
@@ -119,9 +124,29 @@ The product **is** the boundary. Treat every claim here as load-bearing.
 - **Platforms.** Linux and macOS are supported natively. Windows is supported
   through **WSL2** (the distro is a normal Linux host). Native `win32` fails
   closed with a WSL2 hint; it has no native backend in this package.
-- **No secret audit log.** There is no command log. The optional `OSB_TRACE`
-  JSONL is debug-only and records events and unsandboxed pattern indexes, not
-  command text or pattern values.
+- **Redacted audit log.** A best-effort local JSONL log defaults to
+  `$XDG_STATE_HOME/opencode-sandbox/audit.jsonl` (mode `0600`, rotated near
+  2 MB; `OPENCODE_SANDBOX_AUDIT=0` disables, `OPENCODE_SANDBOX_AUDIT_FILE`
+  overrides). It records event names, platform, policy counts, tool action
+  names and refusal kinds only. Command text, URLs, environment values, file
+  contents and credentials are never written; control characters are
+  stripped and strings bounded. A write failure never changes a sandbox
+  decision. The optional `OSB_TRACE` JSONL is separate, debug-only, and also
+  excludes command text and pattern values.
+- **Network allowlist.** A non-empty `networkAllowlist` keeps direct network
+  denied and routes the shell through a host-side HTTP/CONNECT + SOCKS5 proxy
+  that allows only the listed DNS host[:port] rules (no port means 80/443; IP
+  literals and wildcard-only entries are rejected). Linux uses a `0600` Unix
+  socket plus an in-sandbox localhost bridge; macOS uses loopback with a
+  Seatbelt rule limited to the proxy port. It is not a TLS-intercepting proxy:
+  it authorizes the CONNECT host and port, does not inspect payloads and does
+  not defend against DNS rebinding. Treat it as an egress scope limit, not
+  data-loss prevention. A malformed list fails closed at setup.
+- **MCP wrapper.** `opencode-sandbox mcp -- <command>` runs a local stdio MCP
+  server through the same wrapper, trusted policy and proxy, inheriting
+  stdin/stdout only; diagnostics go to stderr. It fails closed if the sandbox
+  cannot be built. Remote MCP/LSP servers and unwrapped local MCP configs stay
+  outside the boundary.
 
 ## V1 adapter
 
@@ -148,25 +173,26 @@ in-process permission hook for OpenCode's file tools and `webfetch`:
   and `writablePaths`; protected workspace config and `deniedPaths` are always
   refused, including when the path does not exist yet;
 - `deniedPaths` are refused for reads as well;
-- `webfetch` is allow, deny, or hostname-allowlisted, and OpenCode checks every
-  redirect through the same hook;
+- `webfetch` is deny by default, or explicitly allow / hostname-allowlisted;
+  OpenCode checks every redirect through the same hook;
 - symlinks, including broken links, are resolved component by component before
   the policy check.
 
 It protects against prompt injection and misconfigured permissions, not against
 a compromised OpenCode process or a malicious plugin running in the same
 process. The V1 `tool.execute.before` guard is best-effort and does not see
-`webfetch` redirects. MCP, LSP, `websearch`, image generation and non-shell
-subprocesses remain outside. `webfetch` defaults to `"allow"`; use `"deny"` or
-a non-empty `webfetchAllowlist` when exfiltration is in scope.
+`webfetch` redirects. MCP (unless launched through `opencode-sandbox mcp`),
+LSP, `websearch`, image generation and non-shell subprocesses remain outside.
+`webfetch` defaults to `"deny"`; set `"allow"` or a non-empty
+`webfetchAllowlist` explicitly when needed.
 
 ## Known limitations
 
 - The **shell service** is OS-sandboxed. On V2, file tools and `webfetch` are
-  policy-guarded in-process; on V1 they are best-effort. MCP servers, LSP
-  servers, formatters, `websearch`, the image-generation provider call,
-  subagents' other tools and processes outside the shell service remain outside
-  the OS boundary. Local image inputs and image URLs still go through the same
+  policy-guarded in-process; on V1 they are best-effort. MCP servers (unless
+  explicitly wrapped with `opencode-sandbox mcp`), LSP servers, formatters,
+  `websearch`, the image-generation provider call, subagents' other tools and
+  processes outside the shell service remain outside the OS boundary. Local image inputs and image URLs still go through the same
   `read`/`webfetch` policy. The tool guard is not a substitute for a
   whole-process sandbox when the threat includes a compromised OpenCode.
 - The tool guard resolves symlinks but not hard links or a path swapped after
@@ -261,8 +287,8 @@ a non-empty `webfetchAllowlist` when exfiltration is in scope.
 - The `webfetch` tool checks every redirect through the permission hook. The
   `image_generate` tool checks its input image URL only once, then follows
   redirects internally; an allowed host can redirect an image URL to a host
-  outside the allowlist. Use `webfetch: "deny"` when image URL exfiltration is
-  in scope.
+  outside the allowlist. `webfetch` is denied by default; keep it denied (or
+  narrow) when image URL exfiltration is in scope.
 - Do not run OpenCode as root. The workspace and credential guard is scoped to
   the home of the user running OpenCode and the listed system roots; a
   root-run process broadens what is readable and writable, including other
@@ -280,11 +306,14 @@ a non-empty `webfetchAllowlist` when exfiltration is in scope.
   points at the synthetic home temp. The allowlist includes read-only system trees such as `/Library`,
   `/private/var/db`, `/opt` and `/usr/local`; they are not the host home, but
   they may contain application data or package-manager configuration.
-- `network: "allow"` shares the whole host network. There is no shell-network
-  domain allowlist and no TLS-intercepting proxy; use the OS firewall or a VM
-  if you need per-host shell egress control. `webfetchAllowlist` filters the
-  `webfetch` tool by hostname; it is not a proxy and does not govern shell
-  egress.
+- `network: "allow"` shares the whole host network. For narrow shell egress,
+  use `networkAllowlist`: it keeps direct network denied and allows only the
+  named DNS hosts through a non-intercepting host proxy. It does not inspect
+  TLS payloads, does not defend against DNS rebinding to internal addresses,
+  and programs that ignore proxy environment variables will fail closed; use
+  `network: "allow"` or a VM/firewall when a tool cannot be made proxy-aware.
+  `webfetchAllowlist` is a separate in-process filter for the `webfetch` tool,
+  not a proxy and not shell egress.
 - Explicit `writablePaths`, `readablePaths` and `passEnv` are trust decisions.
 - Windows is unsupported and fails closed.
 - The startup probe proves the sandbox can be created at load time. A later

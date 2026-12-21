@@ -327,6 +327,19 @@ export function buildDarwinProfile(input: DarwinProfileInput): string {
       ")",
       "(allow network*)"
     );
+  } else if (input.proxyPort !== undefined) {
+    rules.push(
+      "",
+      "; Allowlist proxy: only the host loopback proxy endpoint is reachable",
+      "; TLS trust only; DNS resolution stays host-side in the proxy",
+      "(allow mach-lookup",
+      '  (global-name "com.apple.TrustEvaluationAgent")',
+      '  (global-name "com.apple.trustd")',
+      '  (global-name "com.apple.trustd.agent")',
+      ")",
+      '(allow network-bind (local ip "localhost:*"))',
+      `(allow network-outbound (remote ip "localhost:${input.proxyPort}"))`
+    );
   }
 
   return rules.join("\n");
@@ -361,6 +374,16 @@ export function darwinEnvironment(input: DarwinProfileInput): Record<string, str
     if (RESERVED_ENV.has(key)) continue;
     const value = input.env[key];
     if (value !== undefined) env[key] = value;
+  }
+  if (input.proxyPort !== undefined) {
+    const http = `http://127.0.0.1:${input.proxyPort}`;
+    const socks = `socks5h://127.0.0.1:${input.proxyPort}`;
+    env.HTTP_PROXY = http;
+    env.HTTPS_PROXY = http;
+    env.http_proxy = http;
+    env.https_proxy = http;
+    env.ALL_PROXY = socks;
+    env.all_proxy = socks;
   }
   return env;
 }

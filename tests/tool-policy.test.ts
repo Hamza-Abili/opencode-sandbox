@@ -19,7 +19,11 @@ function outsideBase(): string {
   return fs.realpathSync.native(process.platform === "darwin" ? "/private/var/tmp" : "/var/tmp");
 }
 
-function fixture(overrides: Record<string, unknown> = {}, base = os.tmpdir()) {
+function fixture(
+  overrides: Record<string, unknown> = {},
+  base = os.tmpdir(),
+  onDeny?: (action: string) => void
+) {
   const workspace = fs.realpathSync.native(fs.mkdtempSync(path.join(base, "osb-tool-")));
   const writable = tempDir("osb-tool-rw-");
   const readable = tempDir("osb-tool-ro-");
@@ -43,7 +47,9 @@ function fixture(overrides: Record<string, unknown> = {}, base = os.tmpdir()) {
   const policy = createToolPolicy(
     layout,
     options,
-    process.platform === "darwin" ? "darwin" : "linux"
+    process.platform === "darwin" ? "darwin" : "linux",
+    workspace,
+    onDeny
   );
   const cleanup = () => {
     fs.rmSync(workspace, { recursive: true, force: true });
@@ -656,8 +662,17 @@ describe("evaluatePermission", () => {
     }
   });
 
-  test("enforces webfetch allow, deny and allowlist modes", () => {
-    const f = fixture();
+  test("enforces webfetch default deny, allow, deny and allowlist modes", () => {
+    const defaults = fixture();
+    try {
+      const blocked = event("webfetch", ["https://example.com/docs"]);
+      evaluatePermission(blocked, defaults.policy);
+      expect(blocked.effect).toBe("deny");
+    } finally {
+      defaults.cleanup();
+    }
+
+    const f = fixture({ webfetch: "allow" });
     try {
       const allowed = event("webfetch", ["https://example.com/docs"]);
       evaluatePermission(allowed, f.policy);
@@ -731,7 +746,16 @@ describe("evaluatePermission", () => {
   });
 
   test("allows the schedule tool-selection sentinel for webfetch", () => {
-    const f = fixture();
+    const defaults = fixture();
+    try {
+      const sentinel = event("webfetch", ["*"]);
+      evaluatePermission(sentinel, defaults.policy);
+      expect(sentinel.effect).toBe("deny");
+    } finally {
+      defaults.cleanup();
+    }
+
+    const f = fixture({ webfetch: "allow" });
     try {
       const sentinel = event("webfetch", ["*"]);
       evaluatePermission(sentinel, f.policy);
@@ -960,6 +984,23 @@ describe("guardToolInput", () => {
       expect(() => guardToolInput("read", { command: "echo" }, f.policy)).not.toThrow();
       expect(() => guardToolInput("patch", {}, f.policy)).not.toThrow();
       expect(() => guardToolInput("webfetch", {}, f.policy)).not.toThrow();
+    } finally {
+      f.cleanup();
+    }
+  });
+});
+
+describe("audit callback", () => {
+  test("reports denied actions from permission and tool-guard paths", () => {
+    const denied: string[] = [];
+    const f = fixture({}, os.tmpdir(), (action) => denied.push(action));
+    try {
+      const outside = path.join(f.layout.hostHome, ".ssh", "id_rsa");
+      const read = event("read", [outside]);
+      evaluatePermission(read, f.policy);
+      expect(read.effect).toBe("deny");
+      expect(() => guardToolInput("write", { filePath: outside }, f.policy)).toThrow();
+      expect(denied).toEqual(["read", "write"]);
     } finally {
       f.cleanup();
     }

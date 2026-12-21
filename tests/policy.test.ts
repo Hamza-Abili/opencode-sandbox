@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -24,6 +25,14 @@ function fixture() {
 function writePolicy(file: string, value: unknown, mode = 0o600): void {
   fs.writeFileSync(file, JSON.stringify(value), { mode });
   fs.chmodSync(file, mode);
+}
+
+function projectPolicyFile(f: ReturnType<typeof fixture>): string {
+  const hash = createHash("sha256")
+    .update(fs.realpathSync.native(f.workspace))
+    .digest("hex")
+    .slice(0, 16);
+  return path.join(path.dirname(f.paths.user), "sandbox", "projects", `${hash}.json`);
 }
 
 function resolve(
@@ -208,6 +217,88 @@ describe("resolveEffectiveOptions", () => {
     }
   });
 
+  test("warns when plugin options try to widen webfetch", () => {
+    const f = fixture();
+    try {
+      const denied = resolve(f, { webfetch: "allow" });
+      expect(denied.options.webfetch).toBe("deny");
+      expect(denied.warnings.join("\n")).toContain("webfetch options");
+
+      writePolicy(f.paths.user, { webfetchAllowlist: ["allowed.example"] });
+      const wider = resolve(f, { webfetchAllowlist: ["evil.example"] });
+      expect(wider.options.webfetchAllowlist).toEqual([]);
+      expect(wider.options.webfetch).toBe("deny");
+      expect(wider.warnings.join("\n")).toContain("webfetch options");
+
+      const narrower = resolve(f, { webfetchAllowlist: ["allowed.example"] });
+      expect(narrower.options.webfetchAllowlist).toEqual(["allowed.example"]);
+      expect(narrower.warnings.join("\n")).not.toContain("webfetch options");
+    } finally {
+      fs.rmSync(f.root, { recursive: true, force: true });
+    }
+  });
+
+  test("networkAllowlist is trusted-only and normalized", () => {
+    const f = fixture();
+    try {
+      writePolicy(f.paths.user, { networkAllowlist: ["Registry.NPMJS.ORG", "*.example.com:443"] });
+      let result = resolve(f);
+      expect(result.user.used).toBe(true);
+      expect(result.options.networkAllowlist).toEqual(["registry.npmjs.org", "*.example.com:443"]);
+
+      result = resolve(f, { networkAllowlist: ["example.com"] });
+      expect(result.options.networkAllowlist).toEqual(["registry.npmjs.org", "*.example.com:443"]);
+      expect(result.warnings.join("\n")).toContain("networkAllowlist");
+
+      result = resolve(f, { networkAllowlist: [] });
+      expect(result.options.networkAllowlist).toEqual([]);
+    } finally {
+      fs.rmSync(f.root, { recursive: true, force: true });
+    }
+  });
+
+  test("a per-project policy replaces the user file and is still capped by system", () => {
+    const f = fixture();
+    try {
+      writePolicy(f.paths.user, { network: "allow", deniedPaths: ["user.secret"] });
+      const projectFile = projectPolicyFile(f);
+      fs.mkdirSync(path.dirname(projectFile), { recursive: true, mode: 0o700 });
+      writePolicy(projectFile, { networkAllowlist: ["registry.npmjs.org"], deniedPaths: [".env"] });
+      const result = resolve(f);
+      expect(result.project.used).toBe(true);
+      expect(result.project.present).toBe(true);
+      expect(result.user.used).toBe(false);
+      expect(result.user.shadowed).toBe(true);
+      expect(result.options.networkAllowlist).toEqual(["registry.npmjs.org"]);
+      expect(result.options.deniedPaths).toEqual([path.join(f.workspace, ".env")]);
+
+      const tightened = resolve(f, { networkAllowlist: ["evil.example"] });
+      expect(tightened.options.networkAllowlist).toEqual(["registry.npmjs.org"]);
+      expect(tightened.warnings.join("\n")).toContain(projectFile);
+    } finally {
+      fs.rmSync(f.root, { recursive: true, force: true });
+    }
+  });
+
+  test("a malformed per-project policy fails safe to defaults instead of the user file", () => {
+    const f = fixture();
+    try {
+      writePolicy(f.paths.user, { network: "allow", mode: "permissive" });
+      const projectFile = projectPolicyFile(f);
+      fs.mkdirSync(path.dirname(projectFile), { recursive: true, mode: 0o700 });
+      fs.writeFileSync(projectFile, "{ broken");
+      const result = resolve(f);
+      expect(result.options).toEqual(DEFAULT_OPTIONS);
+      expect(result.project.present).toBe(true);
+      expect(result.project.used).toBe(false);
+      expect(result.user.used).toBe(false);
+      expect(result.errors.join("\n")).toContain(projectFile);
+      expect(result.errors.join("\n")).toContain("not valid JSON");
+    } finally {
+      fs.rmSync(f.root, { recursive: true, force: true });
+    }
+  });
+
   test("unknown keys and unsafe permissions ignore the file", () => {
     const f = fixture();
     try {
@@ -322,5 +413,18 @@ describe("capBySystem", () => {
 
     const disjoint = capBySystem(user, parseOptions({ webfetchAllowlist: ["c.example"] }, "/tmp"));
     expect(disjoint.webfetch).toBe("deny");
+  });
+
+  test("caps networkAllowlist by exact pattern in the system baseline", () => {
+    const user = parseOptions(
+      { networkAllowlist: ["registry.npmjs.org", "*.example.com"] },
+      "/tmp"
+    );
+    const system = parseOptions(
+      { networkAllowlist: ["registry.npmjs.org", "api.example.com"] },
+      "/tmp"
+    );
+    expect(capBySystem(user, system).networkAllowlist).toEqual(["registry.npmjs.org"]);
+    expect(capBySystem(user, parseOptions({}, "/tmp")).networkAllowlist).toEqual([]);
   });
 });

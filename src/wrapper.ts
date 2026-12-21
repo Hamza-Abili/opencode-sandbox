@@ -15,6 +15,14 @@ import os from "node:os";
 import path from "node:path";
 import { type Resolved, resolveSandboxBinary } from "./binary.ts";
 import { buildDarwinProfile, darwinEnvironment } from "./darwin.ts";
+import {
+  type HostRule,
+  type NetworkProxy,
+  PROXY_BRIDGE_SCRIPT,
+  parseNetworkAllowlist,
+  proxySocketPath,
+  startNetworkProxy,
+} from "./network.ts";
 import { contains } from "./paths.ts";
 import { probe, runProcess } from "./probe.ts";
 import { buildLinuxProfile } from "./profile.ts";
@@ -117,13 +125,56 @@ const HEADER = [
   "fi",
 ].join("\n");
 
-function linuxScript(runtime: Omit<SandboxRuntime, "dispose">, args: string[]): string {
+interface LinuxBridge {
+  socketPath: string;
+  scriptPath: string;
+  runtimePath: string;
+  bunBeBun: boolean;
+}
+
+function linuxScript(
+  runtime: Omit<SandboxRuntime, "dispose">,
+  args: string[],
+  bridge?: LinuxBridge
+): string {
   const { binary, shell } = runtime;
+  const base = shellJoin([binary, ...args]);
+  if (bridge === undefined) {
+    const invocation = [
+      base,
+      "--chdir",
+      '"$cwd"',
+      "--",
+      shellQuotePattern(shell),
+      "-c",
+      '"$2"',
+    ].join(" ");
+    return `${HEADER}\n${cwdGuard(runtime.layout)}\nexec ${invocation}\n`;
+  }
+
+  // The host proxy listens on a Unix socket mounted at the same path inside
+  // the network namespace. The tiny bridge listens on sandbox loopback and
+  // forwards to that socket; the child shell receives proxy environment
+  // variables from the bridge. The runtime and script are read-only mounts.
+  const env = bridge.bunBeBun ? "/usr/bin/env BUN_BE_BUN=1 " : "";
   const invocation = [
-    shellJoin([binary, ...args]),
+    base,
     "--chdir",
     '"$cwd"',
+    "--bind",
+    shellQuotePattern(bridge.socketPath),
+    shellQuotePattern(bridge.socketPath),
+    "--ro-bind",
+    shellQuotePattern(bridge.runtimePath),
+    shellQuotePattern(bridge.runtimePath),
+    "--ro-bind",
+    shellQuotePattern(bridge.scriptPath),
+    shellQuotePattern(bridge.scriptPath),
     "--",
+    env,
+    shellQuotePattern(bridge.runtimePath),
+    shellQuotePattern(bridge.scriptPath),
+    shellQuotePattern(bridge.socketPath),
     shellQuotePattern(shell),
     "-c",
     '"$2"',
@@ -186,7 +237,12 @@ export async function prepareRuntime(
     return { ok: false, reason: error instanceof Error ? error.message : String(error) };
   }
 
+  let proxy: NetworkProxy | undefined;
   const cleanup = () => {
+    if (proxy !== undefined) {
+      void proxy.close().catch(() => {});
+      proxy = undefined;
+    }
     try {
       fs.rmSync(dir, { recursive: true, force: true });
     } catch {
@@ -195,6 +251,21 @@ export async function prepareRuntime(
   };
 
   try {
+    let rules: HostRule[] = [];
+    if (options.networkAllowlist.length > 0) {
+      const parsed = parseNetworkAllowlist(options.networkAllowlist);
+      if (parsed === undefined) {
+        cleanup();
+        return { ok: false, reason: "invalid networkAllowlist policy" };
+      }
+      rules = parsed;
+      proxy = await startNetworkProxy(rules, {
+        endpoint:
+          platform === "linux" ? { kind: "unix", path: proxySocketPath(dir) } : { kind: "tcp" },
+      });
+    }
+    const effectiveNetwork = proxy === undefined ? options.network : "deny";
+
     const base: Omit<SandboxRuntime, "dispose"> = {
       platform,
       binary: binary.path,
@@ -207,15 +278,28 @@ export async function prepareRuntime(
 
     let script: string;
     if (platform === "linux") {
+      let bridge: LinuxBridge | undefined;
+      if (proxy !== undefined && proxy.endpoint.kind === "unix" && proxy.endpoint.socketPath) {
+        const scriptPath = path.join(dir, "proxy-bridge.mjs");
+        fs.writeFileSync(scriptPath, PROXY_BRIDGE_SCRIPT, { mode: 0o600, flag: "wx" });
+        fs.chmodSync(scriptPath, 0o600);
+        bridge = {
+          socketPath: proxy.endpoint.socketPath,
+          scriptPath,
+          runtimePath: fs.realpathSync.native(process.execPath),
+          bunBeBun: typeof (process.versions as { bun?: string }).bun === "string",
+        };
+      }
       script = linuxScript(
         base,
         buildLinuxProfile({
           layout,
-          network: options.network,
+          network: effectiveNetwork,
           passEnv: options.passEnv,
           shell: options.shell,
           env: process.env,
-        })
+        }),
+        bridge
       );
     } else {
       const home = path.join(dir, "home");
@@ -223,13 +307,18 @@ export async function prepareRuntime(
         fs.mkdirSync(path.join(home, sub), { recursive: true, mode: 0o700 });
       }
       const profilePath = path.join(dir, "profile.sb");
+      const proxyPort =
+        proxy?.endpoint.kind === "tcp" && proxy.endpoint.port !== undefined
+          ? proxy.endpoint.port
+          : undefined;
       const profile = buildDarwinProfile({
         layout,
         home,
-        network: options.network,
+        network: effectiveNetwork,
         passEnv: options.passEnv,
         shell: options.shell,
         env: process.env,
+        proxyPort,
       });
       fs.writeFileSync(profilePath, profile, { mode: 0o600, flag: "wx" });
       script = darwinScript(
@@ -238,10 +327,11 @@ export async function prepareRuntime(
         darwinEnvironment({
           layout,
           home,
-          network: options.network,
+          network: effectiveNetwork,
           passEnv: options.passEnv,
           shell: options.shell,
           env: process.env,
+          proxyPort,
         })
       );
     }

@@ -15,6 +15,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { resolveSandboxBinary } from "../src/binary.ts";
+import { webfetchLabel } from "../src/options.ts";
 import { resolveLayout } from "../src/paths.ts";
 import { resolveEffectiveOptions, trustedPolicyPaths } from "../src/policy.ts";
 import type { Platform, SandboxLayout, SandboxOptions } from "../src/types.ts";
@@ -104,9 +105,10 @@ export function usernsDenied(error: string | undefined): boolean {
 function policySummary(options: SandboxOptions) {
   return {
     network: options.network,
+    networkAllowlist: options.networkAllowlist,
     mode: options.mode,
     toolGuard: options.toolGuard,
-    webfetch: options.webfetch,
+    webfetch: webfetchLabel(options, options.toolGuard === "enforce" ? "enforce" : "off"),
     webfetchAllowlist: options.webfetchAllowlist,
     shell: options.shell,
     writablePaths: options.writablePaths,
@@ -161,6 +163,7 @@ async function main(): Promise<number> {
     prepared?.ok === false ? prepared.reason : resolved?.ok === false ? resolved.reason : undefined;
   const protectedCount = layout?.protectedPaths.length ?? 0;
   const deniedCount = layout?.deniedPaths.length ?? 0;
+  const missingProtected = layout?.protectedPaths.filter((target) => !fs.existsSync(target)) ?? [];
 
   const report = {
     version: version(),
@@ -168,11 +171,19 @@ async function main(): Promise<number> {
     wsl,
     workspace,
     policyFiles: {
+      project: {
+        path: policy.project.path,
+        used: policy.project.used,
+        present: policy.project.present,
+        ignored: policy.project.ignored,
+        shadowed: policy.project.shadowed,
+      },
       user: {
         path: paths.user,
         used: policy.user.used,
         present: policy.user.present,
         ignored: policy.user.ignored,
+        shadowed: policy.user.shadowed,
       },
       system: {
         path: paths.system,
@@ -181,7 +192,10 @@ async function main(): Promise<number> {
       },
     },
     policy: policySummary(policy.options),
-    layout: layout === undefined ? undefined : { protected: protectedCount, denied: deniedCount },
+    layout:
+      layout === undefined
+        ? undefined
+        : { protected: protectedCount, denied: deniedCount, missingProtected },
     layoutError,
     sandbox: resolved?.ok
       ? {
@@ -204,23 +218,38 @@ async function main(): Promise<number> {
     console.log(`opencode-sandbox doctor ${report.version}`);
     console.log(`platform: ${platform}${wsl === undefined ? "" : ` (wsl2: ${wsl})`}`);
     console.log(`workspace: ${workspace}`);
-    const userState = policy.user.used
-      ? "active"
-      : policy.user.ignored
-        ? "ignored (system policy invalid)"
-        : policy.user.present
-          ? "invalid"
-          : "absent";
+    const state = (source: {
+      used: boolean;
+      present: boolean;
+      ignored: boolean;
+      shadowed: boolean;
+    }): string =>
+      source.used
+        ? "active"
+        : source.ignored
+          ? "ignored (system policy invalid)"
+          : source.shadowed
+            ? "shadowed by project policy"
+            : source.present
+              ? "invalid"
+              : "absent";
+    const projectState = state(policy.project);
+    const userState = state(policy.user);
+    console.log(`project policy: ${policy.project.path} (${projectState})`);
     console.log(`trusted policy: ${paths.user} (${userState})`);
-    if (userState === "absent") {
+    if (userState === "absent" && projectState === "absent") {
       console.log("  create one with: bunx --bun @hamzaabili/opencode-sandbox init");
     }
     console.log(
       `system policy: ${paths.system} (${policy.system.used ? "active" : policy.system.present ? "invalid" : "absent"})`
     );
+    const network =
+      policy.options.networkAllowlist.length > 0
+        ? `allowlist(${policy.options.networkAllowlist.length})`
+        : policy.options.network;
     console.log(
-      `effective policy: network=${policy.options.network}, mode=${policy.options.mode}, ` +
-        `toolGuard=${policy.options.toolGuard}, webfetch=${policy.options.webfetch}`
+      `effective policy: network=${network}, mode=${policy.options.mode}, ` +
+        `toolGuard=${policy.options.toolGuard}, webfetch=${webfetchLabel(policy.options, policy.options.toolGuard === "enforce" ? "enforce" : "off")}`
     );
     console.log(
       `mounts: writable=${policy.options.writablePaths.length}, readable=${policy.options.readablePaths.length}, ` +
@@ -228,6 +257,12 @@ async function main(): Promise<number> {
         `unsandboxed=${policy.options.unsandboxedCommands.length}`
     );
     console.log(`shell: ${policy.options.shell}`);
+    if (platform === "linux" && missingProtected.length > 0) {
+      console.log(
+        `protected gaps: ${missingProtected.length} protected path(s) do not exist yet; ` +
+          "bubblewrap cannot bind them read-only until they exist (the tool guard still denies file-tool writes)"
+      );
+    }
     if (resolved?.ok) {
       const version = binaryVersion(resolved.path, platform);
       console.log(

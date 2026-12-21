@@ -759,6 +759,40 @@ describe("createSandbox", () => {
     fs.rmSync(workspace, { recursive: true, force: true });
   });
 
+  test("audit reports webfetch as unguarded when toolGuard is off", async () => {
+    if (!runnable) return;
+    const workspace = tempDir();
+    const root = tempDir("osb-audit-");
+    const file = path.join(root, "audit.jsonl");
+    const shell = fakeShell();
+    const previousFile = process.env.OPENCODE_SANDBOX_AUDIT_FILE;
+    const previousEnabled = process.env.OPENCODE_SANDBOX_AUDIT;
+    process.env.OPENCODE_SANDBOX_AUDIT_FILE = file;
+    process.env.OPENCODE_SANDBOX_AUDIT = "1";
+    const app = await createSandbox(
+      { location: { directory: workspace }, ...shell.context },
+      options(workspace, { toolGuard: "off" })
+    );
+    try {
+      const records = fs
+        .readFileSync(file, "utf8")
+        .trim()
+        .split("\n")
+        .map((line) => JSON.parse(line) as Record<string, unknown>);
+      const ready = records.find((record) => record.event === "ready");
+      expect(ready?.toolGuard).toBe("off");
+      expect(ready?.webfetch).toBe("unguarded");
+    } finally {
+      app.dispose();
+      if (previousFile === undefined) delete process.env.OPENCODE_SANDBOX_AUDIT_FILE;
+      else process.env.OPENCODE_SANDBOX_AUDIT_FILE = previousFile;
+      if (previousEnabled === undefined) delete process.env.OPENCODE_SANDBOX_AUDIT;
+      else process.env.OPENCODE_SANDBOX_AUDIT = previousEnabled;
+      fs.rmSync(root, { recursive: true, force: true });
+      fs.rmSync(workspace, { recursive: true, force: true });
+    }
+  });
+
   test("does not register a tool guard when toolGuard is off", async () => {
     if (!runnable) return;
     const workspace = tempDir();
