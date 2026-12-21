@@ -32,12 +32,15 @@ function cli(
 }
 
 function isolatedEnv(root: string): Record<string, string> {
-  return {
-    HOME: path.join(root, "home"),
+  const env: Record<string, string> = {
     OPENCODE_CONFIG_DIR: path.join(root, "config"),
     XDG_CONFIG_HOME: path.join(root, "xdg"),
     OPENCODE_SANDBOX_AUDIT: "0",
   };
+  // On macOS the runtime directory must live outside the OS temp dirs (the
+  // Seatbelt profile allows writes there), so keep the real HOME for it.
+  if (process.platform !== "darwin") env.HOME = path.join(root, "home");
+  return env;
 }
 
 describe("parseMcpArgs", () => {

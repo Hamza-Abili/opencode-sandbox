@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.5.1 — first published 0.5 release (macOS test fix)
+
+- **macOS test environment.** The `mcp` CLI integration tests no longer
+  override `HOME` under the OS temp directory on macOS, where the runtime
+  directory is intentionally rejected because Seatbelt allows writes there.
+  No runtime code changed from 0.5.0; this fixes the macOS CI failure that
+  blocked the 0.5.0 publish.
+
 ## 0.5.0 — shell egress allowlist, per-project policy, audit and MCP
 
 - **Shell network allowlist.** `networkAllowlist` in the trusted policy keeps
