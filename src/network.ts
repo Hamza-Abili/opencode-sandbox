@@ -214,20 +214,20 @@ function forwardHttp(
   // Bound only the time to receive response headers. Once headers arrive the
   // response may stream idle for longer than timeoutMs (SSE, slow downloads).
   let timer: ReturnType<typeof setTimeout> | undefined;
-  const upstream = http.request(
-    {
-      host,
-      port,
-      method: req.method,
-      path: `${target.pathname}${target.search}`,
-      headers,
-    },
-    (response) => {
-      if (timer !== undefined) clearTimeout(timer);
-      res.writeHead(response.statusCode ?? 502, forwardHeaders(response.headers));
-      response.pipe(res);
-    }
-  );
+  const requestOptions: http.RequestOptions & { autoSelectFamily: boolean } = {
+    host,
+    port,
+    // Fall back across address families like the CONNECT path.
+    autoSelectFamily: true,
+    method: req.method,
+    path: `${target.pathname}${target.search}`,
+    headers,
+  };
+  const upstream = http.request(requestOptions, (response) => {
+    if (timer !== undefined) clearTimeout(timer);
+    res.writeHead(response.statusCode ?? 502, forwardHeaders(response.headers));
+    response.pipe(res);
+  });
   timer = setTimeout(() => upstream.destroy(new Error("upstream timeout")), timeoutMs);
   timer.unref?.();
   const clear = () => {
@@ -478,7 +478,10 @@ export async function startNetworkProxy(
   };
 
   const connectUpstream =
-    options.connectUpstream ?? ((host: string, port: number) => net.connect({ host, port }));
+    options.connectUpstream ??
+    // Try every resolved address (Happy Eyeballs): `localhost` may resolve to
+    // ::1 first while the service listens on 127.0.0.1 only (macOS).
+    ((host: string, port: number) => net.connect({ host, port, autoSelectFamily: true }));
   const httpServer = http.createServer((req, res) => {
     forwardHttp(req, res, rules, timeoutMs);
   });

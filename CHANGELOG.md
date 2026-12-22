@@ -40,6 +40,10 @@
   sandboxed command can replace (`.git/info/exclude`, placeholders, Git config)
   open them non-blocking and check for a regular file, so a FIFO cannot hang
   dispose or the next start.
+- **Network allowlist: dual-stack fallback.** The proxy now tries every
+  resolved address of an allowed host (Happy Eyeballs) for plain HTTP and
+  CONNECT/SOCKS, so `localhost` reaches an IPv4-only service when it
+  resolves to `::1` first (seen on macOS).
 - **Git configuration coverage.** Also follows `submodule.*.update`,
   `difftool`/`mergetool` paths, `trailer.*.command`, LFS custom transfers,
   `gpg.ssh.defaultKeyCommand`, `core.alternateRefsCommand`, `init.templateDir`,
