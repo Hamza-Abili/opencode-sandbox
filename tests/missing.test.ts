@@ -12,6 +12,11 @@ import {
 } from "../src/missing.ts";
 import type { SandboxLayout } from "../src/types.ts";
 
+// Placeholders are a Linux mechanism (bubblewrap cannot bind a missing path;
+// Seatbelt denies it). Liveness reads /proc, which macOS lacks: there the
+// registry conservatively keeps placeholders, so these tests run on Linux.
+const linux = process.platform === "linux";
+
 function tempDir(prefix = "osb-missing-"): string {
   return fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), prefix)));
 }
@@ -65,7 +70,7 @@ const ALL = [
   "scripts/clean.sh",
 ];
 
-describe("missing protected path placeholders", () => {
+describe.skipIf(!linux)("missing protected path placeholders", () => {
   test("creates inert placeholders and leaves approval-gated paths uncovered", () => {
     const workspace = repo();
     const lease = acquirePlaceholders(layout(workspace, ALL, [".husky/_"]), "rt-a");
@@ -209,7 +214,7 @@ describe("missing protected path placeholders", () => {
   });
 });
 
-describe("placeholder hardening", () => {
+describe.skipIf(!linux)("placeholder hardening", () => {
   test("a planted symlink at a temp name cannot redirect the exclude rewrite", () => {
     const workspace = repo();
     const outside = tempDir("osb-missing-outside-");
@@ -285,7 +290,7 @@ describe("placeholder hardening", () => {
   });
 });
 
-describe("non-regular files planted by a sandboxed command", () => {
+describe.skipIf(!linux)("non-regular files planted by a sandboxed command", () => {
   test("a FIFO in place of info/exclude never blocks acquire or release", () => {
     const workspace = repo();
     const info = path.join(workspace, ".git", "info");
