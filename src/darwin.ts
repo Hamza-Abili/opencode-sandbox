@@ -82,6 +82,40 @@ function subpath(value: string): string {
   return `(subpath ${literal(value)})`;
 }
 
+/** Characters that are safe inside a one-character bracket class `[c]`. */
+const BRACKET_SAFE = /^[A-Za-z0-9 ._~+,=@%:!#&'(){}$*?|-]$/;
+
+/**
+ * POSIX ERE matching `target` and everything below it, with the
+ * workspace-relative part matched case-insensitively. Every character is a
+ * bracket class, so no backslash escaping is needed in the SBPL literal.
+ * Returns undefined for paths containing characters that cannot be expressed
+ * safely; the exact-case literal rules still apply to them.
+ */
+export function caseInsensitivePattern(workspace: string, target: string): string | undefined {
+  if (!contains(workspace, target) || target === workspace) return undefined;
+  const relative = path.relative(workspace, target);
+  if (!/[A-Za-z]/.test(relative)) return undefined;
+  const encode = (value: string, fold: boolean): string | undefined => {
+    let out = "";
+    for (const char of value) {
+      if (char === "/") {
+        out += "/";
+        continue;
+      }
+      if (!BRACKET_SAFE.test(char)) return undefined;
+      const lower = char.toLowerCase();
+      const upper = char.toUpperCase();
+      out += fold && lower !== upper ? `[${lower}${upper}]` : `[${char}]`;
+    }
+    return out;
+  };
+  const base = encode(workspace, false);
+  const rest = encode(relative, true);
+  if (base === undefined || rest === undefined) return undefined;
+  return `^${base}/${rest}(/.*)?$`;
+}
+
 function existing(target: string): boolean {
   try {
     fs.lstatSync(target);
@@ -248,6 +282,29 @@ export function buildDarwinProfile(input: DarwinProfileInput): string {
       // modify the same inode. file-link is path-based on the source.
       `(deny file-link (literal ${literal(target)}))`,
       `(deny file-link ${subpath(target)})`
+    );
+  }
+
+  // macOS volumes are usually case-insensitive: a missing `opencode.json` can
+  // be created as `OPENCODE.JSON` and the host loader still finds it. Seatbelt
+  // matches the path as spelled, so add a case-insensitive regex for the
+  // workspace-relative part of every protected path.
+  let unfolded = 0;
+  for (const target of new Set(input.layout.protectedPaths)) {
+    const pattern = caseInsensitivePattern(input.layout.workspace, target);
+    if (pattern === undefined) {
+      if (/[A-Za-z]/.test(path.relative(input.layout.workspace, target))) unfolded++;
+      continue;
+    }
+    rules.push(
+      `(deny file-write* (regex #"${pattern}"))`,
+      `(deny file-link (regex #"${pattern}"))`
+    );
+  }
+  if (unfolded > 0) {
+    console.warn(
+      `[opencode-sandbox] warning: ${unfolded} protected path(s) contain characters the case-insensitive ` +
+        "Seatbelt rule cannot express (for example non-ASCII in the workspace path); only exact-case rules apply to them"
     );
   }
 

@@ -609,3 +609,18 @@ describe("sandbox profiles", () => {
     }
   });
 });
+
+describe(".git/commondir", () => {
+  test("a main repository with a commondir is refused; a linked worktree is not", () => {
+    const workspace = tempDir();
+    try {
+      fs.mkdirSync(path.join(workspace, ".git"));
+      fs.writeFileSync(path.join(workspace, ".git", "commondir"), "../evil\n");
+      expect(() => protectedPaths(workspace)).toThrow(/commondir exists in a main repository/);
+      fs.rmSync(path.join(workspace, ".git", "commondir"));
+      expect(protectedPaths(workspace)).toContain(path.join(workspace, ".git", "commondir"));
+    } finally {
+      fs.rmSync(workspace, { recursive: true, force: true });
+    }
+  });
+});

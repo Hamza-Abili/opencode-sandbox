@@ -152,7 +152,7 @@ async function main(): Promise<number> {
   let prepared: Awaited<ReturnType<typeof prepareRuntime>> | undefined;
   if (supported && layout !== undefined) {
     try {
-      prepared = await prepareRuntime(platform, layout, policy.options);
+      prepared = await prepareRuntime(platform, layout, policy.options, { guardMissing: false });
     } catch (error) {
       prepared = { ok: false, reason: error instanceof Error ? error.message : String(error) };
     }
@@ -259,8 +259,8 @@ async function main(): Promise<number> {
     console.log(`shell: ${policy.options.shell}`);
     if (platform === "linux" && missingProtected.length > 0) {
       console.log(
-        `protected gaps: ${missingProtected.length} protected path(s) do not exist yet; ` +
-          "bubblewrap cannot bind them read-only until they exist (the tool guard still denies file-tool writes)"
+        `missing protected: ${missingProtected.length} path(s) do not exist yet; at startup the plugin ` +
+          "creates inert placeholders for OpenCode config, agent/editor and hook directories and Git internals (see README)"
       );
     }
     if (resolved?.ok) {

@@ -2,7 +2,12 @@ import { describe, expect, test } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { buildDarwinProfile, DARWIN_SYSTEM_READ, darwinEnvironment } from "../src/darwin.ts";
+import {
+  buildDarwinProfile,
+  caseInsensitivePattern,
+  DARWIN_SYSTEM_READ,
+  darwinEnvironment,
+} from "../src/darwin.ts";
 import { resolveLayout } from "../src/paths.ts";
 
 function tempDir(prefix = "osb-darwin-"): string {
@@ -289,5 +294,18 @@ describe("darwinEnvironment", () => {
       fs.rmSync(dir, { recursive: true, force: true });
       fs.rmSync(home, { recursive: true, force: true });
     }
+  });
+});
+
+describe("case-insensitive protected rules", () => {
+  test("folds the workspace-relative part and keeps the workspace exact", () => {
+    expect(caseInsensitivePattern("/Users/me/p", "/Users/me/p/opencode.json")).toBe(
+      "^/[U][s][e][r][s]/[m][e]/[p]/[oO][pP][eE][nN][cC][oO][dD][eE][.][jJ][sS][oO][nN](/.*)?$"
+    );
+    expect(caseInsensitivePattern("/Users/me/p", "/Users/me/p")).toBeUndefined();
+    expect(caseInsensitivePattern("/Users/me/p", "/elsewhere/x")).toBeUndefined();
+    // Characters that cannot be bracket-encoded fall back to the literal rules.
+    expect(caseInsensitivePattern('/Users/me/p"q', '/Users/me/p"q/.opencode')).toBeUndefined();
+    expect(caseInsensitivePattern("/Users/me/p", "/Users/me/p/a\\b")).toBeUndefined();
   });
 });

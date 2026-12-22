@@ -116,6 +116,52 @@ describe("mcp CLI", () => {
     }
   });
 
+  test("SIGTERM stops a server promptly in a repository workspace", async () => {
+    const platform = process.platform === "darwin" ? "darwin" : "linux";
+    const binary = resolveSandboxBinary(platform);
+    const available = binary.ok ? (await probe(platform, binary.path)).available : false;
+    const required =
+      platform === "linux"
+        ? process.env.SANDBOX_REQUIRE_BWRAP === "1"
+        : process.env.SANDBOX_REQUIRE_SANDBOX_EXEC === "1";
+    if (!available && !required) return;
+
+    const root = tempDir();
+    const workspace = path.join(root, "ws");
+    fs.mkdirSync(path.join(workspace, ".git", "objects"), { recursive: true });
+    fs.mkdirSync(path.join(workspace, ".git", "refs"), { recursive: true });
+    fs.writeFileSync(path.join(workspace, ".git", "HEAD"), "ref: refs/heads/main\n");
+    fs.writeFileSync(path.join(workspace, ".git", "config"), "[core]\n\tbare = false\n");
+    fs.mkdirSync(path.join(root, "home"));
+    try {
+      const child = Bun.spawn({
+        cmd: [
+          process.execPath,
+          path.resolve(import.meta.dir, "..", "scripts", "cli.ts"),
+          "mcp",
+          "--workspace",
+          workspace,
+          "--",
+          "/bin/sh",
+          "-c",
+          "printf ready; exec sleep 30",
+        ],
+        env: { ...process.env, ...isolatedEnv(root) },
+        stdin: "ignore",
+        stdout: "pipe",
+        stderr: "ignore",
+      });
+      const reader = child.stdout.getReader();
+      await reader.read(); // "ready": the server runs inside the sandbox
+      const started = Date.now();
+      child.kill("SIGTERM");
+      expect(await child.exited).toBe(143);
+      expect(Date.now() - started).toBeLessThan(5000);
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   test("applies the trusted policy network allowlist to the MCP server", async () => {
     const platform = process.platform === "darwin" ? "darwin" : "linux";
     const binary = resolveSandboxBinary(platform);

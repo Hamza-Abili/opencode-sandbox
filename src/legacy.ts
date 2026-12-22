@@ -14,13 +14,13 @@
  * matters.
  */
 
-import fs from "node:fs";
 import { isShellTool, networkLabel } from "./app.ts";
 import { audit } from "./audit.ts";
 import { matchesUnsandboxed } from "./escape.ts";
 import { webfetchLabel } from "./options.ts";
 import { resolveCwd, resolveLayout } from "./paths.ts";
 import { logPolicy, resolveEffectiveOptions } from "./policy.ts";
+import { removePlantedCommondir } from "./protected.ts";
 import { shellQuote } from "./quote.ts";
 import { createToolPolicy, guardToolInput, isGuardedTool } from "./tool-policy.ts";
 import { trace } from "./trace.ts";
@@ -155,6 +155,8 @@ export async function createLegacyServer(
   const hooks: V1Hooks = {
     "tool.execute.before": async (toolInput, output) => {
       if (isShellTool(toolInput.tool)) {
+        // A command killed with SIGKILL skips the wrapper's own check.
+        removePlantedCommondir(layout.workspace);
         const args = commandArgs(output);
         if (args.command === undefined || args.command === "") return;
         const previous = toolInput.callID === "" ? undefined : wrappedCalls.get(toolInput.callID);
@@ -210,19 +212,9 @@ export async function createLegacyServer(
   );
   const wsl = wslName();
   const network = networkLabel(options);
-  if (process.platform === "linux") {
-    const missing = layout.protectedPaths.filter((target) => !fs.existsSync(target));
-    if (missing.length > 0) {
-      console.warn(
-        `[opencode-sandbox] warning: ${missing.length} protected workspace path(s) do not exist yet; ` +
-          "bubblewrap cannot bind a missing path read-only (see README, Linux missing paths)."
-      );
-      audit("protected_gaps", {
-        platform: process.platform,
-        count: missing.length,
-        generation: "v1",
-      });
-    }
+  const uncovered = prepared.runtime.uncoveredPaths.length;
+  if (uncovered > 0) {
+    audit("protected_gaps", { platform: process.platform, count: uncovered, generation: "v1" });
   }
   console.log(
     `[opencode-sandbox] ready v1 (platform=${process.platform}, ` +
@@ -230,8 +222,8 @@ export async function createLegacyServer(
       `network=${network}, mode=${options.mode}, toolGuard=${toolGuardLabel}, ` +
       `webfetch=${webfetch}, workspace=${layout.workspace}` +
       `${wsl === undefined ? "" : `, wsl=${wsl}`}, ` +
-      `protected=${layout.protectedPaths.length}, denied=${layout.deniedPaths.length}, ` +
-      `unsandboxed=${options.unsandboxedCommands.length})`
+      `protected=${layout.protectedPaths.length}${uncovered > 0 ? `, uncovered=${uncovered}` : ""}, ` +
+      `denied=${layout.deniedPaths.length}, unsandboxed=${options.unsandboxedCommands.length})`
   );
   trace("ready-v1", {
     platform: process.platform,

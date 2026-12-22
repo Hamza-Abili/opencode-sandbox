@@ -6,11 +6,11 @@
  * timeout, permissions and session history keep the original values.
  */
 
-import fs from "node:fs";
 import { audit } from "./audit.ts";
 import { matchesUnsandboxed } from "./escape.ts";
 import { webfetchLabel } from "./options.ts";
 import { resolveCwd, resolveLayout } from "./paths.ts";
+import { removePlantedCommondir } from "./protected.ts";
 import {
   createToolPolicy,
   denyPolicyAction,
@@ -343,6 +343,8 @@ export async function createSandbox(ctx: V2Context, options: SandboxOptions): Pr
 
   try {
     const registration = await ctx.shell.hook("create.before", (event) => {
+      // A command killed with SIGKILL skips the wrapper's own check.
+      removePlantedCommondir(layout.workspace);
       const unsandboxed = matchesUnsandboxed(event.command, options.unsandboxedCommands);
       if (unsandboxed !== undefined) {
         const patternIndex = options.unsandboxedCommands.indexOf(unsandboxed);
@@ -363,26 +365,16 @@ export async function createSandbox(ctx: V2Context, options: SandboxOptions): Pr
     const wsl = wslName();
     const network = networkLabel(options);
 
-    if (platform === "linux") {
-      const missing = layout.protectedPaths.filter((target) => !fs.existsSync(target));
-      if (missing.length > 0) {
-        console.warn(
-          `[opencode-sandbox] warning: ${missing.length} protected workspace path(s) do not exist yet; ` +
-            "bubblewrap cannot bind a missing path read-only, so a shell command can create them until " +
-            "they exist. The tool guard still denies file-tool writes; create the file/directory at setup " +
-            "to close the gap (see README, Linux missing paths)."
-        );
-        audit("protected_gaps", { platform, count: missing.length });
-      }
-    }
+    const uncovered = prepared.runtime.uncoveredPaths.length;
+    if (uncovered > 0) audit("protected_gaps", { platform, count: uncovered });
 
     console.log(
       `[opencode-sandbox] ready (platform=${platform}, sandbox=${platform === "linux" ? "bwrap" : "seatbelt"}, ` +
         `network=${network}, mode=${options.mode}, toolGuard=${toolGuard}, ` +
         `webfetch=${webfetch}, workspace=${layout.workspace}` +
         `${wsl === undefined ? "" : `, wsl=${wsl}`}, ` +
-        `protected=${layout.protectedPaths.length}, denied=${layout.deniedPaths.length}, ` +
-        `unsandboxed=${options.unsandboxedCommands.length})`
+        `protected=${layout.protectedPaths.length}${uncovered > 0 ? `, uncovered=${uncovered}` : ""}, ` +
+        `denied=${layout.deniedPaths.length}, unsandboxed=${options.unsandboxedCommands.length})`
     );
     trace("ready", {
       platform,
@@ -397,6 +389,7 @@ export async function createSandbox(ctx: V2Context, options: SandboxOptions): Pr
       workspace: layout.workspace,
       wsl,
       protectedPaths: layout.protectedPaths.length,
+      uncoveredPaths: uncovered,
       deniedPaths: layout.deniedPaths.length,
       unsandboxedCommands: options.unsandboxedCommands.length,
     });

@@ -1,5 +1,63 @@
 # Changelog
 
+## 0.5.2 — security: hook managers, Git config targets and missing paths
+
+- **Security: Git hook managers and `core.hooksPath`.** A workspace
+  `core.hooksPath` (Husky's `.husky/_`, `.githooks`, …) was writable inside
+  the sandbox, so a sandboxed command could plant a hook that the host ran at
+  the next `git commit`. The trusted host Git configuration (system, global,
+  repository, worktree, following `include`/`includeIf`) is now read at
+  startup: the hooks path, included config files inside the workspace, and
+  workspace scripts named by command keys (`core.fsmonitor`, `filter.*`,
+  `diff.*.textconv`, …) are protected, as are the workspace targets of
+  symlinked hooks. Aliases are not followed, bare tokens count only when the
+  file exists, and `node_modules` is never protected. A `core.hooksPath` equal to the workspace root
+  is refused. `.husky`, `lefthook*.yml`, `.pre-commit-config.yaml`, `.vscode`,
+  `.idea`, `.cursor` and `.mcp.json` join the protected set.
+- **Security: missing protected paths on Linux.** bubblewrap cannot bind a
+  missing path, so in a fresh repository a sandboxed command could create
+  `.opencode/plugins/*.ts` or `opencode.json`. Before the profile is built,
+  the plugin now creates inert placeholders that are bound read-only: empty
+  directories (`.opencode`, `.claude`, `.agents`, `.vscode`, `.cursor`,
+  `.husky`, missing hook/template directories, Git internals; invisible to
+  Git), empty Git internal files, `{}` for `opencode.json(c)` and for
+  `lefthook-local.*` where lefthook is used, and an empty file for missing
+  Git-config targets whose directory exists, hidden from Git through a marked `.git/info/exclude`
+  block. A shared per-workspace registry lets the last clean shutdown remove
+  unchanged placeholders once no sandbox for the workspace runs; after a
+  crash they stay and keep protecting. Approval-gated paths (`.envrc`,
+  `.mcp.json`, …) stay uncovered when missing, as documented. The startup line
+  reports `uncovered=N`; the noisy "protected paths do not exist yet" warning
+  is gone. `doctor` stays non-destructive.
+- **Security: `.git/commondir` redirect.** A sandboxed command could write a
+  `.git/commondir` in any existing repository and point host Git at a config
+  and hooks directory it controlled, so the next host `git status` ran its
+  code. macOS now denies the path; on Linux one created by a command is removed
+  when the command ends (also when it is stopped by SIGTERM/SIGINT/SIGHUP),
+  before the next command and on shutdown; a new start refuses a main
+  repository that has one, and the plugin's own Git discovery ignores it.
+- **Robustness: planted FIFOs.** Host-side reads of workspace files that a
+  sandboxed command can replace (`.git/info/exclude`, placeholders, Git config)
+  open them non-blocking and check for a regular file, so a FIFO cannot hang
+  dispose or the next start.
+- **Git configuration coverage.** Also follows `submodule.*.update`,
+  `difftool`/`mergetool` paths, `trailer.*.command`, LFS custom transfers,
+  `gpg.ssh.defaultKeyCommand`, `core.alternateRefsCommand`, `init.templateDir`,
+  `GIT_CONFIG_COUNT` entries and packaged system config (Homebrew, Xcode), and
+  protects workspace targets of symlinked hooks in an outside hooks directory.
+- **macOS: case-insensitive protection.** Protected paths are also denied
+  through a case-insensitive Seatbelt pattern, so `OPENCODE.JSON` cannot stand
+  in for a missing `opencode.json` on a case-insensitive volume.
+- **Behavior changes.** Agents can no longer write `.vscode`, `.idea`,
+  `.cursor`, `.husky`, lefthook/pre-commit configs or `.mcp.json` (edit them
+  yourself). On Linux the placeholders above appear in the workspace while
+  OpenCode runs; a placeholder you edit is kept. A `core.hooksPath` equal to
+  the workspace root is refused, as is a main repository containing
+  `.git/commondir`. On Linux in a repository root, the wrapper now runs
+  bubblewrap as a child instead of `exec` so it can check `.git/commondir`
+  after the command; the exit status is passed through unchanged (128+n when
+  stopped by a signal).
+
 ## 0.5.1 — first published 0.5 release (macOS test fix)
 
 - **macOS test environment.** The `mcp` CLI integration tests no longer

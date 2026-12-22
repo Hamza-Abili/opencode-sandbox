@@ -8,13 +8,19 @@
  * `.envrc`. Leaving those writable turns a prompt-injected command into host
  * code execution after the next restart or `git commit`.
  *
+ * Git configuration can also point into the workspace (`core.hooksPath`,
+ * includes, command keys); those targets are protected too (git-config.ts).
+ *
  * They are read-only inside the sandbox and write-denied by the tool guard.
  * Reads stay available. Paths that do not exist yet cannot be bind-mounted on
- * Linux; the tool guard still denies the file tools, and the gap is documented.
+ * Linux; the runtime creates inert placeholders for them before the sandbox
+ * starts (missing.ts).
  */
 
 import fs from "node:fs";
 import path from "node:path";
+import { audit } from "./audit.ts";
+import { type GitConfigSources, gitExecTargets } from "./git-config.ts";
 import { canonicalTarget, contains } from "./path-utils.ts";
 
 /** Relative to the workspace root. */
@@ -26,6 +32,10 @@ export const PROTECTED_WORKSPACE_PATHS = [
   ".agents",
   ".git/config",
   ".git/config.worktree",
+  // Never legitimate in a main `.git` directory: it would point Git at a
+  // config and hooks directory elsewhere. Denied on macOS; on Linux a new
+  // start refuses it and the wrapper removes one created by a command.
+  ".git/commondir",
   ".git/hooks",
   ".git/info/attributes",
   ".git/modules",
@@ -33,10 +43,41 @@ export const PROTECTED_WORKSPACE_PATHS = [
   ".gitattributes",
   ".gitmodules",
   ".envrc",
+  // Git hook managers: Husky's hooks directory and the configs that lefthook
+  // and pre-commit hooks installed in .git/hooks read on every commit.
+  ".husky",
+  "lefthook.yml",
+  "lefthook.yaml",
+  ".lefthook.yml",
+  ".lefthook.yaml",
+  "lefthook-local.yml",
+  "lefthook-local.yaml",
+  ".lefthook-local.yml",
+  ".lefthook-local.yaml",
+  ".pre-commit-config.yaml",
+  // Editor and agent configuration that can name host commands
+  // (interpreters, tasks, run configurations, MCP servers).
+  ".vscode",
+  ".idea",
+  ".cursor",
+  ".mcp.json",
 ];
 
 /** Trees whose repository-controlled contents a host process loads later. */
 const NESTED_PROTECTED_DIRS = [".opencode", ".claude", ".agents"];
+
+/**
+ * Agent directories that are safe to create empty before the sandbox starts
+ * (Linux binds them read-only; missing.ts adds `.vscode`, `.cursor` and
+ * `.husky`). Empty directories are invisible to Git and inert for the loaders
+ * that read them. `.idea` is not created: it changes how an IDE opens the
+ * project.
+ */
+export const MATERIALIZE_DIRS = [".opencode", ".claude", ".agents"];
+
+/** Hook directories whose symlinked entries execute their target. */
+const HOOK_DIRS = [".git/hooks", ".husky"];
+const MAX_HOOK_ENTRIES = 2_000;
 
 const MAX_PROTECTED_ENTRIES = 50_000;
 
@@ -288,6 +329,49 @@ function rejectNestedSymlinks(root: string): void {
 }
 
 /**
+ * A hook entry that is a symlink executes its target. When that target is a
+ * workspace file (for example `.husky/pre-commit -> ../scripts/hook.sh`), the
+ * read-only hook directory alone does not help: protect the real target too.
+ * Targets outside the workspace are not writable by the sandbox.
+ */
+function protectHookTargets(result: Set<string>, workspace: string, root: string): void {
+  const info = lstatOrNull(root);
+  if (info === null || !info.isDirectory()) return;
+  const stack = [root];
+  let seen = 0;
+  while (stack.length > 0) {
+    const current = stack.pop() as string;
+    let entries: string[];
+    try {
+      entries = fs.readdirSync(current);
+    } catch {
+      continue;
+    }
+    for (const name of entries) {
+      if (++seen > MAX_HOOK_ENTRIES) {
+        throw new Error(
+          `hook directory ${root} has more than ${MAX_HOOK_ENTRIES} entries; refusing to guess`
+        );
+      }
+      const target = path.join(current, name);
+      const entry = lstatOrNull(target);
+      if (entry === null) continue;
+      if (entry.isSymbolicLink()) {
+        const resolved = realpathOrNull(target);
+        const lexical = canonicalTarget(target);
+        for (const candidate of [resolved, lexical]) {
+          if (candidate !== null && contains(workspace, candidate) && !contains(root, candidate)) {
+            result.add(candidate);
+          }
+        }
+        continue;
+      }
+      if (entry.isDirectory()) stack.push(target);
+    }
+  }
+}
+
+/**
  * Find `.git` entries inside the workspace (submodules, nested repositories,
  * absorbed worktrees) and protect them. A `.git` file pointer may point outside
  * the workspace (main repository `.git/modules` for a linked worktree); that
@@ -370,10 +454,72 @@ function protectNestedGit(
  * would break `git add`/`commit`, so only the pointer file is protected in
  * that layout.
  */
-export function protectedPaths(workspace: string, writablePaths: readonly string[] = []): string[] {
+/**
+ * Remove a `.git/commondir` from the workspace's main `.git` directory. Git
+ * never creates one there (only under `.git/worktrees/<name>`), and Linux
+ * cannot protect it ahead of time, so one that appears was created by a
+ * sandboxed command to point host Git at a config and hooks directory it
+ * wrote. Called after each sandboxed command (wrapper), before each command,
+ * and on dispose/exit, so a killed command does not leave it behind. A
+ * non-empty directory is left; Git refuses it and the next start refuses too.
+ */
+export function removePlantedCommondir(workspace: string): boolean {
+  const git = path.join(workspace, ".git");
+  if (!(lstatOrNull(git)?.isDirectory() ?? false)) return false;
+  const target = path.join(git, "commondir");
+  const info = lstatOrNull(target);
+  if (info === null) return false;
+  try {
+    if (info.isDirectory()) fs.rmdirSync(target);
+    else fs.unlinkSync(target);
+  } catch {
+    return false;
+  }
+  console.error(
+    `[opencode-sandbox] removed ${target}, created by a sandboxed command (it would redirect host Git)`
+  );
+  audit("commondir_removed");
+  return true;
+}
+
+export function protectedPaths(
+  workspace: string,
+  writablePaths: readonly string[] = [],
+  gitSources?: GitConfigSources
+): string[] {
+  return protectedLayout(workspace, writablePaths, gitSources).paths;
+}
+
+export interface ProtectedLayout {
+  /** Every protected path (see protectedPaths). */
+  paths: string[];
+  /** Workspace hook directories named by `core.hooksPath`. */
+  hookDirs: string[];
+}
+
+export function protectedLayout(
+  workspace: string,
+  writablePaths: readonly string[] = [],
+  gitSources?: GitConfigSources
+): ProtectedLayout {
   const result = new Set<string>();
   for (const relative of PROTECTED_WORKSPACE_PATHS) {
     addProtected(result, workspace, path.join(workspace, relative));
+  }
+
+  // Workspace targets of the host Git configuration: core.hooksPath,
+  // included config files and workspace scripts named by command keys.
+  const gitTargets = gitExecTargets(workspace, gitSources);
+  for (const target of [...gitTargets.hookDirs, ...gitTargets.files]) {
+    addProtected(result, workspace, target);
+  }
+  const hookDirs = new Set([
+    ...HOOK_DIRS.map((relative) => path.join(workspace, relative)),
+    ...gitTargets.hookDirs,
+    ...gitTargets.hookScanDirs,
+  ]);
+  for (const dir of hookDirs) {
+    protectHookTargets(result, workspace, dir);
   }
 
   for (const relative of NESTED_PROTECTED_DIRS) {
@@ -420,5 +566,12 @@ export function protectedPaths(workspace: string, writablePaths: readonly string
     }
     addProtected(result, workspace, git);
   }
-  return [...result].sort();
+  if (gitInfo?.isDirectory() && lstatOrNull(path.join(git, "commondir")) !== null) {
+    throw new Error(
+      `${path.join(git, "commondir")} exists in a main repository. Git never creates it there; ` +
+        "it redirects Git to another config and hooks directory and may have been planted by " +
+        "a sandboxed command. Inspect it, remove it, then restart OpenCode"
+    );
+  }
+  return { paths: [...result].sort(), hookDirs: gitTargets.hookDirs };
 }

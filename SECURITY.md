@@ -37,9 +37,27 @@ The product **is** the boundary. Treat every claim here as load-bearing.
   `opencode.json`, `opencode.jsonc`, `.claude`, `.agents`, `.git/config`,
   `.git/config.worktree`, `.git/hooks`, `.git/info/attributes`, `.git/modules`, `.git/worktrees`,
   existing `.git/worktrees/*/config.worktree` files, `.gitattributes`,
-  `.gitmodules` and `.envrc`. Existing paths are read-only mounts (Linux) or
-  write-denied by Seatbelt (macOS); the tool guard refuses writes even to paths
-  that do not exist yet. Every symlink inside a repository-controlled protected
+  `.gitmodules`, `.envrc`, the Git hook managers (`.husky`, `lefthook*.yml`,
+  `.pre-commit-config.yaml`) and editor/MCP config (`.vscode`, `.idea`,
+  `.cursor`, `.mcp.json`). Workspace targets of the trusted host Git
+  configuration are protected too: `core.hooksPath`, `include`/`includeIf`
+  files and workspace scripts named by command keys (`core.fsmonitor`,
+  `filter.*`, `diff.*.textconv`, `submodule.*.update`, …), `init.templateDir`,
+  plus the workspace targets of symlinked hooks (also from a hooks directory
+  outside the workspace). Git aliases are not followed (they run only when
+  typed); bare tokens count only when the file exists; `node_modules` is never
+  protected. Existing paths are read-only mounts (Linux) or
+  write-denied by Seatbelt (macOS, case-insensitively); the tool guard refuses
+  writes even to paths that do not exist yet. On Linux, the plugin creates
+  inert placeholders for missing protected paths before the profile is built,
+  so they are bound read-only: empty directories (`.opencode`, `.claude`,
+  `.agents`, `.vscode`, `.cursor`, `.husky`, a missing hooks or template
+  directory, Git-internal
+  directories), empty Git-internal files, `{}` for `opencode.json(c)` and an
+  empty file for missing Git-config targets (hidden through a marked
+  `.git/info/exclude` block). Unchanged placeholders are removed on the last
+  clean shutdown when no sandbox for the workspace runs; after a crash they
+  remain and keep protecting. Every symlink inside a repository-controlled protected
   tree (`.opencode`, `.claude`, `.agents`) is rejected at setup; a real
   `node_modules` directory is skipped, but a symlink named `node_modules` is
   rejected, and a protected path with a symlinked parent is rejected. A
@@ -55,8 +73,8 @@ The product **is** the boundary. Treat every claim here as load-bearing.
   the same ancestors, so they cannot be renamed around the read-only bind.
   `.gitmodules` is protected.
   `.git/hooks`, `.git/modules` and
-  `.git/worktrees` are protected as roots but not recursively scanned (host-owned; a user hook symlink may target
-  a workspace path, which remains writable). A symlinked `.git/hooks` directory
+  `.git/worktrees` are protected as roots; a hook symlink's workspace target is
+  protected as well. A symlinked `.git/hooks` directory
   itself is rejected at setup; replace it with a real directory. Nested `.gitattributes` files are
   not individually protected. On macOS, Seatbelt denies `file-link` to protected/denied paths;
   pre-existing hardlink aliases remain a limitation (see Known limitations).
@@ -266,14 +284,36 @@ LSP, `websearch`, image generation and non-shell subprocesses remain outside.
   exists.
 - A workspace with more than 50,000 entries (excluding `node_modules`) fails
   closed rather than skipping nested `.git` protection.
-- An allowed `.git/modules` or `.git/worktrees` pointer target that does not
-  exist at setup is the same Linux missing-path class; the tool guard denies
-  writes, but the shell can create the target until it exists.
+- An allowed `.git/modules` or `.git/worktrees` pointer target outside the
+  workspace that does not exist at setup is not created; the tool guard denies
+  writes to it.
+- On Linux, `.envrc`, `.mcp.json`, `.idea`, `.gitattributes`, `.gitmodules`,
+  the main `lefthook*.yml`, `.pre-commit-config.yaml` and Git-config targets
+  whose directory is missing are not created when missing (their loaders ask
+  for approval, need an already-installed hook, or would change behavior); a
+  sandboxed command can create them. `lefthook-local.*` gets a `{}`
+  placeholder when a lefthook config exists.
+- A host hook that runs other workspace files (`make lint`, `npm test`) trusts
+  that project content; the hook and the hook-manager config are protected.
+- `.git/commondir` cannot be protected ahead of time on Linux (any such file
+  changes Git's behavior, so no placeholder exists). Git never creates it in
+  a main `.git` directory; one created by a sandboxed command, which would
+  point host Git at a config and hooks directory the sandbox wrote, is removed
+  when that command ends (normally or by SIGTERM/SIGINT/SIGHUP), before the
+  next command starts, and on shutdown; a new start refuses a repository that
+  has one. A host `git` run while that command is still running, or after a
+  SIGKILL and before the next command or shutdown, is exposed. macOS denies
+  it outright.
+- Git-config command targets under `node_modules` (a `core.fsmonitor` or
+  filter pointing at `node_modules/.bin/...`) are not protected, so that
+  dependency installs keep working.
+- In-progress rebase/sequencer state (`.git/rebase-merge`, `.git/sequencer`)
+  is writable: a sandboxed command can add `exec` lines that run if you then
+  continue the rebase on the host. Inspect `git rebase --edit-todo` first.
+- A workspace without `.git` can be turned into a repository by a sandboxed
+  `git init`; its new `.git/config` and `.git/hooks` are not protected.
 - A nested repository with its own checked-out submodules/worktrees is not
   supported; open it at its root.
-- `.git/hooks` is protected as a root but not recursively scanned. If a user
-  symlinks a hook into the workspace, that target is writable by the sandbox;
-  keep hook targets outside the workspace.
 - V1 replay tracking is bounded to keep memory small; a replay evicted from the
   bound is refused, never run unsandboxed.
 - `unsandboxedCommands` runs the matching command on the host by explicit user

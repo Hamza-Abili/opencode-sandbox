@@ -13,7 +13,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { contains } from "./path-utils.ts";
-import { protectedPaths } from "./protected.ts";
+import { protectedLayout } from "./protected.ts";
 import type { SandboxLayout } from "./types.ts";
 
 export { contains };
@@ -422,7 +422,8 @@ export function resolveLayout(
     }
   }
 
-  const protectedRoots = protectedPaths(root, [...writable]);
+  const guarded = protectedLayout(root, [...writable]);
+  const protectedRoots = guarded.paths;
   for (const target of writable) {
     if (protectedRoots.some((guard) => contains(guard, target))) {
       throw new Error(
@@ -439,6 +440,7 @@ export function resolveLayout(
     writablePaths: [...writable],
     readablePaths: [...readable],
     protectedPaths: protectedRoots,
+    hookDirs: guarded.hookDirs,
     deniedPaths: resolveDeniedPaths(options.deniedPaths ?? [], root, hostHome),
   };
 }

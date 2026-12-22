@@ -80,6 +80,8 @@ export interface SandboxLayout {
    * exist yet.
    */
   protectedPaths: string[];
+  /** Workspace hook directories named by `core.hooksPath` (subset of protectedPaths). */
+  hookDirs?: string[];
   /** Absolute paths hidden from the sandbox and denied by the tool guard. */
   deniedPaths: string[];
 }

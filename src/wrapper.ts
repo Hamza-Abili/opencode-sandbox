@@ -13,8 +13,15 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { audit } from "./audit.ts";
 import { type Resolved, resolveSandboxBinary } from "./binary.ts";
 import { buildDarwinProfile, darwinEnvironment } from "./darwin.ts";
+import {
+  acquirePlaceholders,
+  type PlaceholderLease,
+  WORKSPACE_MARKER,
+  workspaceMarker,
+} from "./missing.ts";
 import {
   type HostRule,
   type NetworkProxy,
@@ -26,6 +33,7 @@ import {
 import { contains } from "./paths.ts";
 import { probe, runProcess } from "./probe.ts";
 import { buildLinuxProfile } from "./profile.ts";
+import { removePlantedCommondir } from "./protected.ts";
 import { shellJoin } from "./quote.ts";
 import type { Platform, SandboxLayout, SandboxOptions } from "./types.ts";
 
@@ -37,7 +45,17 @@ export interface SandboxRuntime {
   options: SandboxOptions;
   dir: string;
   wrapper: string;
+  /** Protected paths still missing after placeholders were created (Linux). */
+  uncoveredPaths: string[];
   dispose(): void;
+}
+
+export interface PrepareOptions {
+  /**
+   * Linux: create inert placeholders for missing protected paths before the
+   * profile is built. `doctor` disables this to stay non-destructive.
+   */
+  guardMissing?: boolean;
 }
 
 export type RuntimeResult = { ok: true; runtime: SandboxRuntime } | { ok: false; reason: string };
@@ -132,11 +150,9 @@ interface LinuxBridge {
   bunBeBun: boolean;
 }
 
-function linuxScript(
-  runtime: Omit<SandboxRuntime, "dispose">,
-  args: string[],
-  bridge?: LinuxBridge
-): string {
+type RuntimeBase = Omit<SandboxRuntime, "dispose" | "uncoveredPaths">;
+
+function linuxScript(runtime: RuntimeBase, args: string[], bridge?: LinuxBridge): string {
   const { binary, shell } = runtime;
   const base = shellJoin([binary, ...args]);
   if (bridge === undefined) {
@@ -149,7 +165,7 @@ function linuxScript(
       "-c",
       '"$2"',
     ].join(" ");
-    return `${HEADER}\n${cwdGuard(runtime.layout)}\nexec ${invocation}\n`;
+    return `${HEADER}\n${cwdGuard(runtime.layout)}\n${linuxRun(runtime.layout, invocation)}`;
   }
 
   // The host proxy listens on a Unix socket mounted at the same path inside
@@ -179,11 +195,58 @@ function linuxScript(
     "-c",
     '"$2"',
   ].join(" ");
-  return `${HEADER}\n${cwdGuard(runtime.layout)}\nexec ${invocation}\n`;
+  return `${HEADER}\n${cwdGuard(runtime.layout)}\n${linuxRun(runtime.layout, invocation)}`;
+}
+
+/**
+ * Run bubblewrap as a child (not `exec`) when the workspace is a main Git
+ * repository, so the host wrapper can remove a `.git/commondir` a sandboxed
+ * command created (see removePlantedCommondir) as soon as the sandbox exits;
+ * the PID namespace and --die-with-parent guarantee its processes are gone.
+ * OpenCode stops commands by signalling the process group: bubblewrap gets
+ * the signal directly, and the traps make this shell run the check before it
+ * exits with the conventional 128+n status. A SIGKILL skips the trap; the
+ * host repeats the check before the next command and on dispose/exit.
+ * Contract: callers stop the wrapper by signalling its process group (as
+ * OpenCode does) or its children too (`opencode-sandbox mcp`); a signal to
+ * the wrapper PID alone waits for the command to finish.
+ */
+function linuxRun(layout: SandboxLayout, invocation: string): string {
+  const gitDir = path.join(layout.workspace, ".git");
+  let mainRepo = false;
+  try {
+    mainRepo = fs.lstatSync(gitDir).isDirectory();
+  } catch {
+    // Not a repository root: nothing to check.
+  }
+  if (!mainRepo) return `exec ${invocation}\n`;
+  const commondir = shellQuotePattern(path.join(gitDir, "commondir"));
+  const rm = fs.existsSync("/usr/bin/rm") ? "/usr/bin/rm" : "/bin/rm";
+  const rmdir = fs.existsSync("/usr/bin/rmdir") ? "/usr/bin/rmdir" : "/bin/rmdir";
+  return [
+    "check_commondir() {",
+    `  if [ -d ${commondir} ] && [ ! -L ${commondir} ]; then`,
+    `    ${rmdir} -- ${commondir} 2>/dev/null || :`,
+    `  elif [ -e ${commondir} ] || [ -L ${commondir} ]; then`,
+    `    ${rm} -f -- ${commondir} || :`,
+    "  else",
+    "    return 0",
+    "  fi",
+    `  echo "opencode-sandbox: removed "${commondir}" created by a sandboxed command (it would redirect host Git)" >&2`,
+    "}",
+    "trap 'check_commondir; exit 129' HUP",
+    "trap 'check_commondir; exit 130' INT",
+    "trap 'check_commondir; exit 143' TERM",
+    "status=0",
+    `${invocation} || status=$?`,
+    "check_commondir",
+    'exit "$status"',
+    "",
+  ].join("\n");
 }
 
 function darwinScript(
-  runtime: Omit<SandboxRuntime, "dispose">,
+  runtime: RuntimeBase,
   profilePath: string,
   env: Record<string, string>
 ): string {
@@ -220,7 +283,8 @@ async function probeWrapper(wrapper: string, cwd: string): Promise<void> {
 export async function prepareRuntime(
   platform: Platform,
   layout: SandboxLayout,
-  options: SandboxOptions
+  options: SandboxOptions,
+  prepare: PrepareOptions = {}
 ): Promise<RuntimeResult> {
   const binary: Resolved = resolveSandboxBinary(platform);
   if (!binary.ok) return { ok: false, reason: binary.reason };
@@ -238,7 +302,16 @@ export async function prepareRuntime(
   }
 
   let proxy: NetworkProxy | undefined;
+  let lease: PlaceholderLease | undefined;
+  const onExit = () => {
+    removePlantedCommondir(layout.workspace);
+    lease?.release();
+  };
   const cleanup = () => {
+    process.off("exit", onExit);
+    removePlantedCommondir(layout.workspace);
+    lease?.release();
+    lease = undefined;
     if (proxy !== undefined) {
       void proxy.close().catch(() => {});
       proxy = undefined;
@@ -266,7 +339,18 @@ export async function prepareRuntime(
     }
     const effectiveNetwork = proxy === undefined ? options.network : "deny";
 
-    const base: Omit<SandboxRuntime, "dispose"> = {
+    // bubblewrap cannot bind a missing path: create inert placeholders for
+    // the missing protected paths before the profile is built, so they are
+    // bound read-only (see missing.ts).
+    let uncoveredPaths: string[] = [];
+    if (platform === "linux" && prepare.guardMissing !== false) {
+      process.on("exit", onExit);
+      lease = acquirePlaceholders(layout, path.basename(dir));
+      uncoveredPaths = lease.uncovered;
+      if (lease.created.length > 0) audit("protected_created", { count: lease.created.length });
+    }
+
+    const base: RuntimeBase = {
       platform,
       binary: binary.path,
       shell: options.shell,
@@ -292,13 +376,18 @@ export async function prepareRuntime(
       }
       script = linuxScript(
         base,
-        buildLinuxProfile({
-          layout,
-          network: effectiveNetwork,
-          passEnv: options.passEnv,
-          shell: options.shell,
-          env: process.env,
-        }),
+        [
+          ...buildLinuxProfile({
+            layout,
+            network: effectiveNetwork,
+            passEnv: options.passEnv,
+            shell: options.shell,
+            env: process.env,
+          }),
+          "--setenv",
+          WORKSPACE_MARKER,
+          workspaceMarker(layout.workspace),
+        ],
         bridge
       );
     } else {
@@ -343,6 +432,7 @@ export async function prepareRuntime(
       ok: true,
       runtime: {
         ...base,
+        uncoveredPaths,
         dispose: cleanup,
       },
     };

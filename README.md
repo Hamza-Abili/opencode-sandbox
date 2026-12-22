@@ -28,10 +28,15 @@ repository's `opencode.json` can only tighten it, never set `network: "allow"`,
 add `~/.ssh` as readable, pass a provider token, or disable the tool guard
 (once the plugin is loaded; see the plugin-removal limitation below).
 OpenCode/Git configuration and execution hooks (`.opencode`, `opencode.json`,
-`.git/hooks`, `.git/config`, `.envrc`) are read-only inside the sandbox, so a
-prompt-injected command cannot persist code that runs on the host after a
-restart or `git commit` through those existing paths. Platform limits
-(macOS rename/hardlinks, Linux missing paths) are documented below.
+`.git/hooks`, `.git/config`, `core.hooksPath` targets such as Husky, lefthook
+and pre-commit configs, editor/MCP config, `.envrc`) are read-only inside the
+sandbox, so a prompt-injected command cannot plant code that the host runs
+after a restart or `git commit` (residual windows are listed under
+limitations). On Linux, where bubblewrap can only protect
+existing paths, the plugin creates inert placeholders for the missing OpenCode
+config and hook paths before the first command. Platform limits (macOS
+hardlinks, approval-gated loaders, workspace contents you run yourself) are
+documented below.
 
 On V2, an in-process tool guard applies the same workspace policy to OpenCode's
 file tools and `webfetch`, including a hostname allowlist. It is a policy layer,
@@ -139,7 +144,7 @@ Restart OpenCode. On load the plugin logs:
 
 ```
 [opencode-sandbox] ready (platform=linux, sandbox=bwrap, network=deny, mode=enforce, toolGuard=enforce,
-webfetch=deny, workspace=/path/to/project, protected=14, denied=0, unsandboxed=0)
+webfetch=deny, workspace=/path/to/project, protected=28, denied=0, unsandboxed=0)
 ```
 
 If you run OpenCode inside WSL2, the same line adds `wsl=<distro>`.
@@ -390,8 +395,46 @@ policy only when a tool cannot be made proxy-aware.
   (see [Network allowlist](#network-allowlist)).
 - **Workspace config**: `.opencode`, `opencode.json`, `opencode.jsonc`,
   `.claude`, `.agents`, `.git/config`, `.git/config.worktree`, `.git/hooks`,
-  `.git/info/attributes`, `.git/modules`, `.git/worktrees`, `.gitmodules`, `.gitattributes` and
-  `.envrc` are readable but not writable inside the sandbox. Existing
+  `.git/info/attributes`, `.git/modules`, `.git/worktrees`, `.gitmodules`, `.gitattributes`,
+  `.envrc`, the Git hook managers (`.husky`, `lefthook*.yml`,
+  `.pre-commit-config.yaml`) and editor/MCP config (`.vscode`, `.idea`,
+  `.cursor`, `.mcp.json`) are readable but not writable inside the sandbox.
+- **Git configuration targets**: the trusted host Git configuration (system,
+  global, repository and worktree files, following `include`/`includeIf`) is
+  read at startup. A workspace `core.hooksPath` (for example Husky's
+  `.husky/_`), included config files inside the workspace, and workspace
+  scripts named by command keys (`core.fsmonitor`, `filter.*.clean`,
+  `diff.*.textconv`, `submodule.*.update`, …) and an `init.templateDir`
+  are protected the same way, as are the workspace targets of symlinked hooks
+  (including hooks in a hooks directory outside the workspace). A
+  `core.hooksPath` equal to the workspace root is refused. Git aliases
+  are not followed: they run only when you type them, like any workspace
+  script. Bare tokens such as `tools/x.sh` count only when the file exists;
+  explicit `./`, `../`, `/` or `~/` paths always count; `node_modules` is
+  never protected.
+- **Missing protected paths (Linux)**: bubblewrap can only bind an existing
+  path, so before the sandbox profile is built the plugin creates inert
+  placeholders, which are then bound read-only:
+  - empty directories (invisible to Git): `.opencode`, `.claude`, `.agents`,
+    `.vscode`, `.cursor`, `.husky`, a missing `core.hooksPath` or
+    `init.templateDir` directory, and
+    `.git/hooks`/`modules`/`worktrees` under a real `.git`;
+  - empty Git-internal files (`.git/info/attributes`, `config.worktree`);
+  - `opencode.json`/`opencode.jsonc` containing `{}` (OpenCode treats it as
+    empty config), `{}` for lefthook's optional `lefthook-local.*` when a
+    lefthook config exists, and an empty file for a missing workspace file
+    named by the Git configuration when its directory exists. These are listed in a marked block of the repository's
+    `.git/info/exclude`, so Git does not see them.
+
+  The placeholders stay while any OpenCode process uses the workspace, and
+  after a crash (they keep protecting). On the last clean shutdown, when no
+  sandbox for the workspace is still running, unchanged placeholders and the
+  exclude block are removed; a placeholder you edited is kept. Nothing is
+  renamed, deleted or followed through a symlink. You can edit a placeholder
+  from the host (your editor) at any time; while OpenCode runs it is hidden
+  from Git by the exclude block, so commit it after OpenCode exits. Paths that
+  stay uncovered when missing are listed below; the startup line reports them
+  as `uncovered=N`. Existing
   linked-worktree `config.worktree` files are covered too. The tool guard also
   denies writes to paths that do not exist yet. Every symlink inside a
   repository-controlled protected tree (`.opencode`, `.claude`, `.agents`) is
@@ -413,17 +456,15 @@ policy only when a tool cannot be made proxy-aware.
   submodules outside a subdirectory workspace are trusted-repository input and
   are not writable by the sandbox. `.git/hooks`, `.git/modules` and
   `.git/worktrees` are protected as roots but not recursively scanned: they are
-  host-owned, and a user hook symlink may point at a workspace path. On Linux,
-  a missing path cannot be bind-mounted;
-  the shell gap is documented below. On macOS, Seatbelt denies the directory
-  entry and existing paths, and denies `file-link` to protected/denied paths;
-  pre-existing hardlink aliases remain (see below). Nested `.gitattributes`
+  host-owned; a hook symlink's workspace target is protected (see above). On
+  macOS, Seatbelt denies the directory entry, existing and missing paths
+  (case-insensitively, so `OPENCODE.JSON` is denied too), and denies
+  `file-link` to protected/denied paths; pre-existing hardlink aliases remain
+  (see below). Nested `.gitattributes`
   files are not individually protected. Git submodule/worktree metadata is
   read-only, so run submodule and worktree updates outside the sandbox. A nested `.git`
   created after setup is denied to the file tools but remains a shell
-  missing-path residual. If you symlink a Git
-  hook into the workspace, that target is writable by the sandbox; keep hook
-  targets outside the workspace.
+  missing-path residual.
 - **Denied paths**: files listed in `deniedPaths` are masked (empty on Linux,
   denied on macOS), directories become empty, and the tool guard denies reads
   and writes. Use it for `.env`, `secrets/` or other workspace credentials.
@@ -538,17 +579,44 @@ skips the guard only when the shell sandbox itself cannot be installed.
   relying on shell protection.
 - A workspace with more than 50,000 entries (excluding `node_modules`) fails
   closed rather than skipping nested `.git` protection.
-- An allowed `.git/modules` or `.git/worktrees` pointer target that does not
-  exist at setup is the same Linux missing-path class; the tool guard denies
-  writes, but the shell can create the target until it exists.
+- An allowed `.git/modules` or `.git/worktrees` pointer target outside the
+  workspace that does not exist at setup is not created; the tool guard denies
+  writes to it.
+- A host hook script that runs other workspace files (a `pre-commit` hook that
+  calls `make lint`, a Husky hook that runs `npm test`) trusts those files.
+  The hook and the hook-manager config are protected; the workspace code the
+  hook chooses to run is project content, like any script you run yourself.
+- A workspace without `.git` can be turned into a repository by a sandboxed
+  `git init`; its new `.git/config` and `.git/hooks` are not protected. Run
+  `git init` on the host before starting OpenCode if you will commit there.
 - A nested repository with its own checked-out submodules/worktrees is not
   supported: pointers are allowed only under the opened repository's root
   `.git/modules`/`.git/worktrees`. Open the nested repository at its root.
-- Missing config paths on Linux: `bwrap` cannot bind a read-only source that
-  does not exist. The tool guard still denies writes to them, but a shell
-  command can create e.g. a new `opencode.json`; on macOS this gap does not
-  exist. Create the file (or the `.opencode` directory) before relying on the
-  gap being closed on Linux.
+- `.git/commondir` cannot be protected ahead of time on Linux (any such file
+  changes Git's behavior, so no placeholder exists). Git never creates it in
+  a main `.git` directory; one created by a sandboxed command, which would
+  point host Git at a config and hooks directory the sandbox wrote, is removed
+  when that command ends (normally or by SIGTERM/SIGINT/SIGHUP), before the
+  next command starts, and on shutdown; a new start refuses a repository that
+  has one. A host `git` run while that command is still running, or after a
+  SIGKILL and before the next command or shutdown, is exposed. macOS denies
+  it outright. In a repository the Linux wrapper therefore keeps bubblewrap
+  in the foreground: stop it by signalling its process group (as OpenCode
+  does); a signal to the wrapper PID alone waits for the command to finish.
+- Git-config command targets under `node_modules` (a `core.fsmonitor` or
+  filter pointing at `node_modules/.bin/...`) are not protected, so that
+  dependency installs keep working.
+- In-progress rebase/sequencer state (`.git/rebase-merge`, `.git/sequencer`)
+  is writable: a sandboxed command can add `exec` lines that run if you then
+  continue the rebase on the host. Inspect `git rebase --edit-todo` first.
+- On Linux, these protected paths are not created when missing, because
+  their loaders ask for approval or their placeholder would change behavior:
+  `.envrc` (direnv requires `direnv allow`), `.mcp.json` (Claude Code asks
+  before starting project servers), `.idea`, `.gitattributes`, `.gitmodules`,
+  the main `lefthook*.yml` and `.pre-commit-config.yaml` (read only by a hook
+  that is already installed and therefore had its config), and a Git-config
+  target whose directory does not exist. A sandboxed command can create them;
+  the tool guard denies the file tools.
 - macOS Seatbelt rules are **path-based**. The profile denies `file-link` to
   protected/denied paths and denies the `.git` and protected directory entries
   against rename, but pre-existing hardlink aliases and nested `.gitattributes`
@@ -574,7 +642,7 @@ skips the guard only when the shell sandbox itself cannot be installed.
 | Network | deny-by-default proxy allowlist, optional TLS termination | deny/allow + optional DNS host proxy allowlist (no TLS interception) |
 | Policy trust | project config can weaken it | trusted files outside the workspace; project config only tightens |
 | File tools | not sandboxed | V2 in-process policy guard |
-| Workspace config | `.git/hooks`/`.git/config` read-only | `.opencode`, `opencode.json`, `.claude`, `.agents`, Git hooks/config, `.envrc` read-only |
+| Workspace config | `.git/hooks`/`.git/config` and a fixed dotfile list read-only | `.opencode`, `opencode.json`, `.claude`, `.agents`, Git hooks/config, `core.hooksPath` targets (Husky), lefthook/pre-commit, editor/MCP config, `.envrc`; Git `include`/command-key targets; Linux placeholders for missing OpenCode/agent/hook paths (approval-gated loaders documented as uncovered) |
 | Secret paths | deny-read list | masked `deniedPaths` + tool-guard denial |
 | Defaults | `permissive` mode | fail-closed `enforce`, network denied, env cleared |
 

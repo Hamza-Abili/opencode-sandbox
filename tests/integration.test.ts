@@ -527,6 +527,139 @@ describe("real sandbox integration", () => {
     }
   });
 
+  test("blocks missing config and hook-manager paths (fresh repository)", async () => {
+    if (!runnable) return;
+    const workspace = tempDir();
+    fs.mkdirSync(path.join(workspace, ".git", "hooks"), { recursive: true });
+    fs.mkdirSync(path.join(workspace, ".git", "objects"), { recursive: true });
+    fs.writeFileSync(path.join(workspace, ".git", "config"), "[core]\n\thooksPath = .husky/_\n");
+    fs.mkdirSync(path.join(workspace, "scripts"));
+    fs.writeFileSync(path.join(workspace, "scripts", "hook.sh"), "#!/bin/sh\n");
+    const { app, run } = await sandbox(workspace);
+    try {
+      await run(
+        "mkdir -p .opencode/plugins; printf EVIL > .opencode/plugins/p.ts; " +
+          "mkdir -p .claude; printf EVIL > .claude/settings.json; " +
+          "mkdir -p .husky/_; printf EVIL > .husky/_/pre-commit; printf EVIL > .husky/pre-commit; " +
+          "printf EVIL > opencode.json; printf EVIL > opencode.jsonc; " +
+          "mkdir -p .vscode; printf EVIL > .vscode/tasks.json; " +
+          "mv opencode.json gone.json; rmdir .opencode; true"
+      );
+      for (const relative of [
+        ".opencode/plugins/p.ts",
+        ".claude/settings.json",
+        ".husky/_/pre-commit",
+        ".husky/pre-commit",
+        ".vscode/tasks.json",
+        "gone.json",
+      ]) {
+        expect(fs.existsSync(path.join(workspace, relative))).toBe(false);
+      }
+      for (const relative of ["opencode.json", "opencode.jsonc"]) {
+        const target = path.join(workspace, relative);
+        // Linux binds a `{}` placeholder read-only; macOS denies creation.
+        if (fs.existsSync(target)) expect(fs.readFileSync(target, "utf8")).toBe("{}\n");
+      }
+      if (platform === "linux") {
+        expect(fs.readFileSync(path.join(workspace, ".git", "info", "exclude"), "utf8")).toContain(
+          "/opencode.json"
+        );
+        const status = await run("git status --porcelain --untracked-files=all");
+        expect(status.stdout).not.toContain("opencode.json");
+      }
+
+      const normal = await run("printf ok > notes.txt");
+      expect(normal.code).toBe(0);
+      expect(fs.readFileSync(path.join(workspace, "notes.txt"), "utf8")).toBe("ok");
+    } finally {
+      app.dispose();
+    }
+    // Clean shutdown removes the unchanged placeholders and the exclude block.
+    expect(fs.existsSync(path.join(workspace, "opencode.json"))).toBe(false);
+    expect(fs.existsSync(path.join(workspace, ".opencode"))).toBe(false);
+    fs.rmSync(workspace, { recursive: true, force: true });
+  });
+
+  test("a sandboxed command cannot leave a .git/commondir for host Git", async () => {
+    if (!runnable) return;
+    const workspace = tempDir();
+    fs.mkdirSync(path.join(workspace, ".git", "objects"), { recursive: true });
+    fs.mkdirSync(path.join(workspace, ".git", "refs"), { recursive: true });
+    fs.writeFileSync(path.join(workspace, ".git", "HEAD"), "ref: refs/heads/main\n");
+    fs.writeFileSync(path.join(workspace, ".git", "config"), "[core]\n\tbare = false\n");
+    const { app, run } = await sandbox(workspace);
+    const commondir = path.join(workspace, ".git", "commondir");
+    try {
+      const planted = await run("mkdir -p evil; printf '../evil\\n' > .git/commondir; true");
+      expect(planted.code).toBe(0);
+      // Linux removes it when the sandbox exits; macOS never lets it exist.
+      expect(fs.existsSync(commondir)).toBe(false);
+      if (platform === "linux") expect(planted.stderr).toContain("commondir");
+      const fifo = await run("mkfifo .git/commondir 2>/dev/null; true");
+      expect(fifo.code).toBe(0);
+      expect(fs.existsSync(commondir)).toBe(false);
+    } finally {
+      app.dispose();
+      fs.rmSync(workspace, { recursive: true, force: true });
+    }
+  });
+
+  test("a killed command cannot leave a .git/commondir behind (Linux)", async () => {
+    if (!runnable || platform !== "linux") return;
+    const workspace = tempDir();
+    fs.mkdirSync(path.join(workspace, ".git", "objects"), { recursive: true });
+    fs.mkdirSync(path.join(workspace, ".git", "refs"), { recursive: true });
+    fs.writeFileSync(path.join(workspace, ".git", "HEAD"), "ref: refs/heads/main\n");
+    fs.writeFileSync(path.join(workspace, ".git", "config"), "[core]\n\tbare = false\n");
+    const { app, shellFor } = await sandbox(workspace);
+    const commondir = path.join(workspace, ".git", "commondir");
+    const plantAndWait = async (signal: NodeJS.Signals) => {
+      const shell = await shellFor();
+      // OpenCode signals the process group of a detached child.
+      const child = Bun.spawn({
+        cmd: ["setsid", shell, "-c", "printf '../evil\\n' > .git/commondir; sleep 30"],
+        cwd: workspace,
+        stdout: "ignore",
+        stderr: "ignore",
+      });
+      for (let i = 0; i < 100 && !fs.existsSync(commondir); i++) await Bun.sleep(20);
+      expect(fs.existsSync(commondir)).toBe(true);
+      process.kill(-child.pid, signal);
+      return await child.exited;
+    };
+    try {
+      expect(await plantAndWait("SIGTERM")).toBe(143);
+      expect(fs.existsSync(commondir)).toBe(false);
+      expect(await plantAndWait("SIGINT")).toBe(130);
+      expect(fs.existsSync(commondir)).toBe(false);
+      // SIGKILL skips the wrapper; the host check before the next command
+      // removes it.
+      await plantAndWait("SIGKILL");
+      expect(fs.existsSync(commondir)).toBe(true);
+      await shellFor();
+      expect(fs.existsSync(commondir)).toBe(false);
+    } finally {
+      app.dispose();
+      fs.rmSync(workspace, { recursive: true, force: true });
+    }
+  });
+
+  test("case-insensitive names cannot stand in for protected paths (macOS)", async () => {
+    if (!runnable || platform !== "darwin") return;
+    const workspace = tempDir();
+    const { app, run } = await sandbox(workspace);
+    try {
+      await run(
+        "printf EVIL > OPENCODE.JSON; mkdir -p .OpenCode/plugins; printf EVIL > .OpenCode/plugins/q.ts; true"
+      );
+      expect(fs.existsSync(path.join(workspace, "OPENCODE.JSON"))).toBe(false);
+      expect(fs.existsSync(path.join(workspace, ".OpenCode", "plugins", "q.ts"))).toBe(false);
+    } finally {
+      app.dispose();
+      fs.rmSync(workspace, { recursive: true, force: true });
+    }
+  });
+
   test("keeps an explicitly readable .git subtree read-only", async () => {
     if (!runnable) return;
     const workspace = tempDir();

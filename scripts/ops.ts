@@ -276,7 +276,7 @@ export async function statusMain(argv: readonly string[]): Promise<CommandResult
     );
     if (report.layout.missingProtected.length > 0 && report.platform === "linux") {
       lines.push(
-        "  note: missing protected paths cannot be bound read-only on Linux until they exist; the tool guard still denies file-tool writes"
+        "  note: at startup the plugin creates inert placeholders for missing OpenCode config, agent/editor and hook directories and Git internals; see README for the rest"
       );
     }
   }

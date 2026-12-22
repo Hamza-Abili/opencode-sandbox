@@ -180,10 +180,16 @@ export async function mcpMain(argv: readonly string[]): Promise<number> {
     for (const [signal, number] of signals) {
       const handler = () => {
         signalCode = 128 + number;
-        try {
-          child.kill(signal);
-        } catch {
-          // already exited
+        // On Linux in a repository the wrapper runs bubblewrap in the
+        // foreground and defers its own signal trap until bwrap exits, so
+        // signal bwrap (its direct children) too; then the trap removes a
+        // planted .git/commondir and the wrapper exits 128+n.
+        for (const pid of [...childPids(child.pid), child.pid]) {
+          try {
+            process.kill(pid, signal);
+          } catch {
+            // already exited
+          }
         }
       };
       handlers.set(signal, handler);
@@ -205,5 +211,19 @@ export async function mcpMain(argv: readonly string[]): Promise<number> {
     return 1;
   } finally {
     runtime.dispose();
+  }
+}
+
+/** Direct children of a process (Linux /proc); empty elsewhere. */
+function childPids(pid: number): number[] {
+  try {
+    return fs
+      .readFileSync(`/proc/${pid}/task/${pid}/children`, "utf8")
+      .trim()
+      .split(/\s+/)
+      .filter((item) => /^\d+$/.test(item))
+      .map(Number);
+  } catch {
+    return [];
   }
 }
