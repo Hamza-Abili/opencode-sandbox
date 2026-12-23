@@ -20,6 +20,10 @@ file. `writablePaths`, `readablePaths`, `passEnv`, `unsandboxedCommands` and
 `networkAllowlist` from a lower layer survive only where the system baseline
 lists the same entry; `deniedPaths` are unioned; `network`, `mode` and
 `toolGuard` can only tighten, and the system `shell` and `webfetch` cap apply.
+`escalation` is the lower of the layers (the baseline defaults to `network`,
+so `host` needs the baseline to allow it; `"off"` removes the tool),
+`readOnlyAgents` are unioned, and a baseline `sandboxMcp: true` forces MCP
+wrapping with only the baseline's own `sandboxMcpExclude` entries honoured.
 A repository's `opencode.json` can only tighten the result and cannot widen
 security options.
 

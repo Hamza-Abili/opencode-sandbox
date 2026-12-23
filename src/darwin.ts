@@ -199,7 +199,7 @@ function addWriteRule(
 function writeRules(input: DarwinProfileInput): WriteRule[] {
   const rules = new Map<string, WriteRule>();
   addWriteRule(rules, input.home, "rw", 0);
-  for (const mount of mountPlan(input.layout)) {
+  for (const mount of mountPlan(input.layout, input.readOnly === true)) {
     addWriteRule(rules, mount.path, mount.mode, 1);
   }
   return [...rules.values()].sort(

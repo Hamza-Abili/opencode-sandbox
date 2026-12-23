@@ -101,3 +101,19 @@ export function readAudit(limit = 20, env: NodeJS.ProcessEnv = process.env): Aud
   const bounded = Math.max(1, Math.min(1000, Math.floor(limit)));
   return { path: file, lines: all.slice(-bounded), total: all.length };
 }
+
+/** One audit record as `ts event key=value ...` for humans. */
+export function formatAuditLine(line: string): string {
+  try {
+    const record = JSON.parse(line) as Record<string, unknown>;
+    const ts = typeof record.ts === "string" ? record.ts : "";
+    const event = typeof record.event === "string" ? record.event : "event";
+    const details = Object.entries(record)
+      .filter(([key]) => key !== "ts" && key !== "event")
+      .map(([key, value]) => `${key}=${String(value)}`)
+      .join(" ");
+    return `${ts} ${event}${details === "" ? "" : ` ${details}`}`;
+  } catch {
+    return line;
+  }
+}

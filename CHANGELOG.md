@@ -1,5 +1,47 @@
 # Changelog
 
+## 0.6.0 — approved escalation, read-only agents, failure hints, `/sandbox`
+
+- **`sandbox_escalate` (V2).** After a sandbox failure the agent can ask to
+  re-run one command with `level: "network"` (filesystem rules unchanged;
+  optional `hosts` for a one-shot proxy that allows exactly those hosts) or
+  `level: "host"` (unsandboxed). Each call shows the full command, level and
+  reason in OpenCode's permission prompt; nothing is saved, project rules
+  cannot auto-approve it, and the approval is a one-shot grant on the exact
+  command and working directory that lives only while the escalate call runs.
+  The command runs through OpenCode's own shell tool, and the result says
+  whether the escalation was actually applied. New trusted option `escalation` (`off`/`network`/`host`,
+  default `network`; plugin options can only lower it). Requests and
+  decisions (`approved`/`denied`/`unavailable`) are audited without command
+  text. A non-interactive run fails fast; other clients time out after 120 s.
+- **Read-only agents (V2).** Trusted `readOnlyAgents` (for example `plan`):
+  their shell commands see the workspace and `writablePaths` read-only, with
+  the sandbox temp dir writable. Agents come from the shell tool call, tracked
+  by call ID; an unmatched shell is read-only while a read-only call is in
+  flight, and every shell is read-only if the tool hooks cannot register.
+  Plugin options can only add agents.
+- **Failure hints (V2).** The shell tool description notes the sandbox in one
+  sentence. Sandboxed failures with a known signature (DNS/unreachable with
+  network off, allowlist proxy refusal, `EROFS`, Seatbelt `EPERM`, wrapper or
+  bwrap refusal) get one `[opencode-sandbox]` line with the next step; a DNS
+  failure with network allowed is reported as not a sandbox denial. Output is
+  never rewritten; escalated and unsandboxed runs get no hint.
+- **`/sandbox` (V2)** posts the live state (engine, mode, network, escalation,
+  tool guard, protected/uncovered counts, read-only agents, MCP wrapping,
+  policy file, last audit events) to the session.
+- **Opt-in MCP wrapping (V2).** Trusted `sandboxMcp: true` starts every
+  enabled local MCP server through `opencode-sandbox mcp` (idempotent; remote
+  servers untouched; `sandboxMcpExclude` by name). `opencode-sandbox mcp`
+  gained `--env NAME` so a server's configured environment reaches it.
+- `status` and `doctor` report the new options; V1 behaviour is unchanged
+  (no escalation, read-only agents, hints, `/sandbox` or MCP wrapping).
+- `bun run smoke` now also runs `scripts/live.ts`: a scripted local mock
+  model drives a real `opencode serve` through the 0.6 features, including an
+  escalation approved through the HTTP API.
+- Note: on OpenCode 2.6.x `context.tool.call` returns an Effect, not a
+  Promise; the plugin runs it with the `effect` module OpenCode provides to
+  plugins (no new dependency).
+
 ## 0.5.3 — security: host environment readable through /proc/1 (Linux)
 
 - **Security: OpenCode's environment was readable inside the Linux sandbox.**

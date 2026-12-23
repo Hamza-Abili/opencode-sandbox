@@ -3,13 +3,10 @@
  * opencode-sandbox — operational CLI commands: `log` and `status`.
  */
 
-import fs from "node:fs";
-import path from "node:path";
-import { auditFilePath, readAudit } from "../src/audit.ts";
-import { webfetchLabel } from "../src/options.ts";
-import { resolveLayout } from "../src/paths.ts";
-import { resolveEffectiveOptions } from "../src/policy.ts";
-import type { SandboxLayout } from "../src/types.ts";
+import { formatAuditLine, readAudit } from "../src/audit.ts";
+import { statusReport } from "../src/status.ts";
+
+export { type StatusReport, statusReport } from "../src/status.ts";
 
 export interface CommandResult {
   code: number;
@@ -98,120 +95,11 @@ export async function logMain(argv: readonly string[]): Promise<CommandResult> {
   if (parsed.flags.has("--raw")) {
     return { code: 0, stdout: `${result.lines.join("\n")}\n`, stderr: "" };
   }
-  const lines = result.lines.map((line) => {
-    try {
-      const record = JSON.parse(line) as Record<string, unknown>;
-      const ts = typeof record.ts === "string" ? record.ts : "";
-      const event = typeof record.event === "string" ? record.event : "event";
-      const details = Object.entries(record)
-        .filter(([key]) => key !== "ts" && key !== "event")
-        .map(([key, value]) => `${key}=${String(value)}`)
-        .join(" ");
-      return `${ts} ${event}${details === "" ? "" : ` ${details}`}`;
-    } catch {
-      return line;
-    }
-  });
+  const lines = result.lines.map(formatAuditLine);
   return {
     code: 0,
     stdout: `${lines.join("\n")}\n(${result.lines.length} of ${result.total} event(s); ${result.path})\n`,
     stderr: "",
-  };
-}
-
-export interface StatusReport {
-  version: string;
-  platform: string;
-  workspace: string;
-  policyFiles: {
-    project: { path: string; used: boolean; present: boolean; ignored: boolean; shadowed: boolean };
-    user: { path: string; used: boolean; present: boolean; ignored: boolean; shadowed: boolean };
-    system: { path: string; used: boolean; present: boolean; ignored: boolean; shadowed: boolean };
-  };
-  policy: {
-    network: string;
-    networkAllowlist: string[];
-    mode: string;
-    toolGuard: string;
-    webfetch: string;
-    webfetchAllowlist: string[];
-    writablePaths: number;
-    readablePaths: number;
-    passEnv: number;
-    deniedPaths: number;
-    unsandboxedCommands: number;
-  };
-  layout?: { workspace: string; protected: number; denied: number; missingProtected: string[] };
-  auditFile: string;
-  warnings: string[];
-  errors: string[];
-  layoutError?: string;
-}
-
-export function statusReport(workspaceArg: string): StatusReport | { error: string } {
-  let workspace: string;
-  try {
-    workspace = fs.realpathSync.native(path.resolve(workspaceArg));
-    if (!fs.statSync(workspace).isDirectory())
-      return { error: `workspace is not a directory: ${workspaceArg}` };
-  } catch {
-    return { error: `workspace is not a directory: ${workspaceArg}` };
-  }
-  const packageFile = path.resolve(import.meta.dir, "..", "package.json");
-  let version = "unknown";
-  try {
-    version =
-      (JSON.parse(fs.readFileSync(packageFile, "utf8")) as { version?: string }).version ?? version;
-  } catch {
-    // keep unknown
-  }
-  const resolved = resolveEffectiveOptions({}, workspace);
-  let layout: SandboxLayout | undefined;
-  let layoutError: string | undefined;
-  try {
-    layout = resolveLayout(workspace, resolved.options);
-  } catch (error) {
-    layoutError = error instanceof Error ? error.message : String(error);
-  }
-  const options = resolved.options;
-  return {
-    version,
-    platform: process.platform,
-    workspace,
-    policyFiles: {
-      project: resolved.project,
-      user: resolved.user,
-      system: resolved.system,
-    },
-    policy: {
-      network:
-        options.networkAllowlist.length > 0
-          ? `allowlist(${options.networkAllowlist.length})`
-          : options.network,
-      networkAllowlist: options.networkAllowlist,
-      mode: options.mode,
-      toolGuard: options.toolGuard,
-      webfetch: webfetchLabel(options, options.toolGuard === "enforce" ? "enforce" : "off"),
-      webfetchAllowlist: options.webfetchAllowlist,
-      writablePaths: options.writablePaths.length,
-      readablePaths: options.readablePaths.length,
-      passEnv: options.passEnv.length,
-      deniedPaths: options.deniedPaths.length,
-      unsandboxedCommands: options.unsandboxedCommands.length,
-    },
-    layout:
-      layout === undefined
-        ? undefined
-        : {
-            workspace: layout.workspace,
-            protected: layout.protectedPaths.length,
-            denied: layout.deniedPaths.length,
-            missingProtected: layout.protectedPaths.filter((target) => !fs.existsSync(target)),
-          },
-    auditFile: auditFilePath(),
-    warnings: resolved.warnings,
-    errors: resolved.errors,
-    layoutError,
   };
 }
 
@@ -258,6 +146,8 @@ export async function statusMain(argv: readonly string[]): Promise<CommandResult
     `system policy: ${report.policyFiles.system.path} (${source(report.policyFiles.system)})`,
     `effective: network=${report.policy.network}, mode=${report.policy.mode}, ` +
       `toolGuard=${report.policy.toolGuard}, webfetch=${report.policy.webfetch}`,
+    `escalation=${report.policy.escalation} (V2), readOnlyAgents=${report.policy.readOnlyAgents.length === 0 ? "none" : report.policy.readOnlyAgents.join(",")}, ` +
+      `sandboxMcp=${report.policy.sandboxMcp}${report.policy.sandboxMcpExclude > 0 ? ` (excluded ${report.policy.sandboxMcpExclude})` : ""}`,
   ];
   if (report.policy.networkAllowlist.length > 0) {
     lines.push(`networkAllowlist: ${report.policy.networkAllowlist.join(", ")}`);

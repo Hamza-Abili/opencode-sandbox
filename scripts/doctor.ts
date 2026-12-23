@@ -116,6 +116,10 @@ function policySummary(options: SandboxOptions) {
     passEnv: options.passEnv,
     deniedPaths: options.deniedPaths,
     unsandboxedCommandCount: options.unsandboxedCommands.length,
+    escalation: options.escalation,
+    readOnlyAgents: options.readOnlyAgents,
+    sandboxMcp: options.sandboxMcp,
+    sandboxMcpExclude: options.sandboxMcpExclude,
   };
 }
 
@@ -255,6 +259,10 @@ async function main(): Promise<number> {
       `mounts: writable=${policy.options.writablePaths.length}, readable=${policy.options.readablePaths.length}, ` +
         `passEnv=${policy.options.passEnv.length}, denied=${deniedCount}, protected=${protectedCount}, ` +
         `unsandboxed=${policy.options.unsandboxedCommands.length}`
+    );
+    console.log(
+      `V2 features: escalation=${policy.options.escalation}, readOnlyAgents=${policy.options.readOnlyAgents.length === 0 ? "none" : policy.options.readOnlyAgents.join(",")}, ` +
+        `sandboxMcp=${policy.options.sandboxMcp} (V1: not supported)`
     );
     console.log(`shell: ${policy.options.shell}`);
     if (platform === "linux" && missingProtected.length > 0) {

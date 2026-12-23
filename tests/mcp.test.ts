@@ -49,11 +49,13 @@ describe("parseMcpArgs", () => {
       parseMcpArgs(["mcp", "--workspace", "/ws", "--", "npx", "-y", "server", "--flag"])
     ).toEqual({
       workspace: "/ws",
+      env: [],
       command: ["npx", "-y", "server", "--flag"],
       help: false,
     });
     expect(parseMcpArgs(["--workspace=/ws", "--", "cat"])).toEqual({
       workspace: "/ws",
+      env: [],
       command: ["cat"],
       help: false,
     });

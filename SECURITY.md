@@ -11,7 +11,10 @@ The product **is** the boundary. Treat every claim here as load-bearing.
 - **No ambient secrets.** The environment is cleared (`--clearenv` on Linux,
   `env -i` on macOS) and rebuilt from a small allowlist plus `passEnv`.
   Provider tokens and host secrets do not reach commands unless the user
-  explicitly passes them.
+  explicitly passes them. On Linux bubblewrap itself is also started with an
+  empty environment, because its PID-namespace reaper is PID 1 inside the
+  sandbox and `/proc/1/environ` would otherwise show OpenCode's environment
+  (fixed in 0.6.0; earlier releases exposed it).
 - **Trusted policy outside the workspace.** Security-widening settings
   (`network: "allow"`, `networkAllowlist`, `mode: "permissive"`,
   `toolGuard: "off"`, `writablePaths`, `readablePaths`, `passEnv`, `shell`,
@@ -203,6 +206,59 @@ process. The V1 `tool.execute.before` guard is best-effort and does not see
 LSP, `websearch`, image generation and non-shell subprocesses remain outside.
 `webfetch` defaults to `"deny"`; set `"allow"` or a non-empty
 `webfetchAllowlist` explicitly when needed.
+
+## Escalation (V2)
+
+`sandbox_escalate` lets the agent ask to run one command with network
+(`network`, optionally limited to named `hosts`) or unsandboxed (`host`). The
+trust boundary is **your approval of that exact command**:
+
+- Approval comes only from the user through OpenCode's permission prompt
+  (`permission.assert`, `save: []`). An `evaluate` hook turns every `allow`
+  (project or user rule, saved approval, default) into `ask`; `deny` stays
+  deny. A repository config cannot pre-approve escalation or raise the
+  `escalation` level; only the trusted policy can, and `host` must be set
+  there explicitly.
+- An approval registers a grant keyed on the exact command string and the
+  resolved working directory. It lives exactly as long as the
+  `sandbox_escalate` call and is applied to at most one shell start; only
+  the shell `create.before` hook applies grants. The result says
+  `escalated` only if the grant was applied; an unused grant (the command was
+  rewritten by another plugin) is reported as not applied and audited as
+  `escalation_unused`, and a grant contested by a second identical start is
+  reported as such (`escalation_contested`). A read-only agent's shell never
+  takes a grant requested by a writable agent.
+- The command runs through OpenCode's own shell tool, so shell permission
+  rules, history and timeouts still apply.
+
+Residuals:
+
+- An approved `host` command runs fully unsandboxed with the host
+  environment, and an approved `network` command has direct network (also
+  when `networkAllowlist` is set, unless `hosts` is given). Read the command
+  before approving.
+- The grant matches by command text and cwd, not by call identity: an
+  identical command started in the same directory while the escalate call is
+  running (for example a parallel tool call, or the terminal) can take the
+  grant instead. It is the same command you approved, it runs once, and the
+  escalate result then says the grant was contested.
+- `opencode run --auto` auto-approves every non-denied prompt, including
+  escalation. A non-interactive `opencode run` rejects it at once; other
+  clients get 120 s before the call fails and the prompt is rejected.
+- With `hosts`, the one-shot proxy is closed when the tool call returns; a
+  command that OpenCode moved to the background loses that network then.
+- Read-only agents (`readOnlyAgents`) are matched from the tool call that
+  started the shell, tracked by call ID until `execute.after`. A shell start
+  without an exact match is read-only while any read-only call is in flight
+  (stricter wins), so a plugin rewriting the command cannot make it writable.
+  Live on 2.6.7, `execute.after` does not fire when the user rejects a shell
+  permission prompt; such calls stay tracked (keeping unmatched shells
+  read-only, the safe direction) until a 30 min safety expiry, with a cap of
+  1024 calls. A terminal shell with no read-only call in flight is writable.
+  If the tool hooks cannot be registered, every shell is read-only. A `host`
+  escalation approved for a read-only agent is unsandboxed.
+- The failure hints and the shell-description note are text for the model,
+  not a control; they never change the command or its original output.
 
 ## Known limitations
 

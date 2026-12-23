@@ -22,7 +22,7 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { type ParsedOptions, parseOptionsSafe } from "./options.ts";
+import { lowerEscalation, type ParsedOptions, parseOptionsSafe } from "./options.ts";
 import { contains } from "./path-utils.ts";
 import { DEFAULT_OPTIONS, type SandboxOptions, type WebFetchMode } from "./types.ts";
 
@@ -42,6 +42,10 @@ const KNOWN_KEYS = new Set([
   "webfetchAllowlist",
   "deniedPaths",
   "unsandboxedCommands",
+  "escalation",
+  "readOnlyAgents",
+  "sandboxMcp",
+  "sandboxMcpExclude",
 ]);
 
 export interface TrustedPolicyPaths {
@@ -277,6 +281,14 @@ export function capBySystem(user: SandboxOptions, system: SandboxOptions): Sandb
     webfetchAllowlist: webfetch.allowlist,
     deniedPaths: [...new Set([...user.deniedPaths, ...system.deniedPaths])],
     unsandboxedCommands: intersect(user.unsandboxedCommands, system.unsandboxedCommands),
+    escalation: lowerEscalation(user.escalation, system.escalation),
+    readOnlyAgents: [...new Set([...user.readOnlyAgents, ...system.readOnlyAgents])],
+    // Wrapping MCP servers only adds confinement: the system file can force it
+    // on, and then only its own exclusions may leave servers unwrapped.
+    sandboxMcp: user.sandboxMcp || system.sandboxMcp,
+    sandboxMcpExclude: system.sandboxMcp
+      ? intersect(user.sandboxMcpExclude, system.sandboxMcpExclude)
+      : user.sandboxMcpExclude,
   };
 }
 
@@ -354,6 +366,23 @@ function tighten(
         `webfetch restrictions in plugin options require toolGuard: "enforce" in ${userPath}; ignored`
       );
     }
+  }
+
+  if (present.has("escalation")) {
+    const lowered = lowerEscalation(effective.escalation, plugin.escalation);
+    if (lowered !== plugin.escalation) warnings.push(widenWarning("escalation", userPath));
+    next.escalation = lowered;
+  }
+  if (present.has("readOnlyAgents")) {
+    // Adding read-only agents only tightens; trusted ones are never removed.
+    next.readOnlyAgents = [...new Set([...effective.readOnlyAgents, ...plugin.readOnlyAgents])];
+  }
+  if (present.has("sandboxMcp")) {
+    if (plugin.sandboxMcp) next.sandboxMcp = true;
+    else if (effective.sandboxMcp) warnings.push(widenWarning("sandboxMcp", userPath));
+  }
+  if (present.has("sandboxMcpExclude") && plugin.sandboxMcpExclude.length > 0) {
+    warnings.push(trustedOnlyWarning("sandboxMcpExclude", userPath));
   }
 
   if (present.has("writablePaths") && plugin.writablePaths.length > 0) {

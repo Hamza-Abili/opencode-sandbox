@@ -5,7 +5,8 @@
  * the narrowest path, so a more specific mount wins: on Linux a later bind
  * shadows an earlier one, and on macOS the last matching Seatbelt rule wins.
  *
- * The workspace is always read-write. `writablePaths` are read-write;
+ * The workspace is read-write, except for a read-only agent run, where every
+ * user mount (workspace and writable paths) becomes read-only. `writablePaths` are read-write;
  * `readablePaths` are read-only, including when they are a subdirectory of the
  * workspace. A readable path that is only an ancestor of the workspace does
  * not make the workspace read-only, because the workspace entry is narrower.
@@ -29,7 +30,7 @@ export function pathDepth(value: string): number {
 }
 
 /** Validated user mounts, broad to narrow and deduplicated. */
-export function mountPlan(layout: SandboxLayout): MountEntry[] {
+export function mountPlan(layout: SandboxLayout, readOnly = false): MountEntry[] {
   const entries: MountEntry[] = [
     { path: layout.workspace, mode: "rw" },
     ...layout.writablePaths.map((value) => ({ path: value, mode: "rw" as const })),
@@ -47,7 +48,10 @@ export function mountPlan(layout: SandboxLayout): MountEntry[] {
     byPath.set(entry.path, entry);
   }
 
-  return [...byPath.values()].sort(
+  const plan = readOnly
+    ? [...byPath.values()].map((entry) => ({ path: entry.path, mode: "ro" as const }))
+    : [...byPath.values()];
+  return plan.sort(
     (left, right) =>
       pathDepth(left.path) - pathDepth(right.path) || left.path.localeCompare(right.path)
   );

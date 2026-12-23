@@ -7,6 +7,8 @@ export type SandboxMode = "enforce" | "permissive";
 export type ToolGuardMode = "enforce" | "off";
 export type WebFetchMode = "allow" | "deny";
 export type Platform = "linux" | "darwin";
+/** Highest escalation level the agent may request (each call needs approval). */
+export type EscalationLevel = "off" | "network" | "host";
 
 export interface SandboxOptions {
   /** Network access inside the sandbox. Default: deny. */
@@ -61,6 +63,21 @@ export interface SandboxOptions {
    * matches.
    */
   unsandboxedCommands: string[];
+  /**
+   * Highest level `sandbox_escalate` may request (V2, trusted policy only;
+   * plugin options can only lower it). Every call needs the user's approval.
+   * Default: network. off: the tool is not registered.
+   */
+  escalation: EscalationLevel;
+  /**
+   * Agents whose shell commands see the workspace read-only (V2). Plugin
+   * options may add agents, never remove trusted ones.
+   */
+  readOnlyAgents: string[];
+  /** Run enabled local MCP servers through `opencode-sandbox mcp` (V2). */
+  sandboxMcp: boolean;
+  /** MCP server names left unwrapped when sandboxMcp is on (trusted policy only). */
+  sandboxMcpExclude: string[];
 }
 
 /** Validated, canonical paths the sandbox is built around. */
@@ -97,6 +114,8 @@ export interface LinuxProfileInput {
   passEnv: string[];
   shell: string;
   env: Record<string, string | undefined>;
+  /** Mount the workspace and writable paths read-only (read-only agents). */
+  readOnly?: boolean;
 }
 
 export interface DarwinProfileInput extends LinuxProfileInput {
@@ -119,6 +138,10 @@ export const DEFAULT_OPTIONS: SandboxOptions = {
   webfetchAllowlist: [],
   deniedPaths: [],
   unsandboxedCommands: [],
+  escalation: "network",
+  readOnlyAgents: [],
+  sandboxMcp: false,
+  sandboxMcpExclude: [],
 };
 
 /** Keys the sandbox always controls; `passEnv` may not override them. */

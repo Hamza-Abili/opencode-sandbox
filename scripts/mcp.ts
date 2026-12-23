@@ -8,7 +8,11 @@
  * and trusted policy, inheriting stdin/stdout so the MCP protocol is untouched.
  *
  * Usage:
- *   opencode-sandbox mcp [--workspace DIR] -- <command> [args...]
+ *   opencode-sandbox mcp [--workspace DIR] [--env NAME]... -- <command> [args...]
+ *
+ * `--env NAME` passes that variable from this process into the sandbox (the
+ * sandbox otherwise clears the environment); the plugin's `sandboxMcp`
+ * wrapping uses it for the server's configured `environment`.
  *
  * Fail-closed: if the sandbox or policy layout cannot be built, the server is
  * not started. Diagnostics go to stderr only; stdout belongs to the protocol.
@@ -26,17 +30,19 @@ import { prepareRuntime } from "../src/wrapper.ts";
 
 export interface McpArgs {
   workspace: string;
+  env: string[];
   command: string[];
   help: boolean;
 }
 
 function usage(): string {
   return [
-    "Usage: opencode-sandbox mcp [--workspace DIR] -- <command> [args...]",
+    "Usage: opencode-sandbox mcp [--workspace DIR] [--env NAME]... -- <command> [args...]",
     "",
     "Run a stdio MCP server inside the same bwrap/Seatbelt sandbox used for",
     "shell commands, using the trusted policy for --workspace (default: cwd).",
     "Stdin/stdout pass through unchanged; diagnostics go to stderr.",
+    "--env NAME passes one variable of this process into the sandbox.",
     "",
     "Example OpenCode config:",
     '  "mcp": { "fs": { "type": "local",',
@@ -47,6 +53,7 @@ function usage(): string {
 
 export function parseMcpArgs(argv: readonly string[]): McpArgs {
   let workspace = process.cwd();
+  const env: string[] = [];
   let help = false;
   let index = 0;
   while (index < argv.length) {
@@ -73,6 +80,15 @@ export function parseMcpArgs(argv: readonly string[]): McpArgs {
       index += 2;
       continue;
     }
+    if (value === "--env") {
+      const next = argv[index + 1];
+      if (next === undefined || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(next)) {
+        throw new Error("--env requires a variable name");
+      }
+      env.push(next);
+      index += 2;
+      continue;
+    }
     if (value.startsWith("--workspace=")) {
       const next = value.slice("--workspace=".length);
       if (next === "") throw new Error("--workspace requires a directory");
@@ -86,7 +102,7 @@ export function parseMcpArgs(argv: readonly string[]): McpArgs {
   if (!help && command.length === 0) {
     throw new Error("missing server command after --");
   }
-  return { workspace, command, help };
+  return { workspace, env, command, help };
 }
 
 export async function mcpMain(argv: readonly string[]): Promise<number> {
@@ -145,7 +161,12 @@ export async function mcpMain(argv: readonly string[]): Promise<number> {
     return 1;
   }
 
-  const prepared = await prepareRuntime(platform, layout, policy.options);
+  // Reserved keys (HOME, PATH, ...) stay sandbox-controlled in the profile.
+  const options =
+    args.env.length === 0
+      ? policy.options
+      : { ...policy.options, passEnv: [...new Set([...policy.options.passEnv, ...args.env])] };
+  const prepared = await prepareRuntime(platform, layout, options);
   if (!prepared.ok) {
     console.error(`opencode-sandbox mcp: ${prepared.reason}; refusing to start the MCP server`);
     audit("mcp_unavailable", { stage: "runtime" });

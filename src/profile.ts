@@ -166,7 +166,7 @@ export function buildLinuxProfile(input: LinuxProfileInput): string[] {
   // readable subdirectory overrides the writable workspace. Protected-path
   // ancestor directories are merged as rw pins so no ancestor can be renamed;
   // a more specific child mount is emitted after its pin and keeps its mode.
-  const mounts = mountPlan(layout);
+  const mounts = mountPlan(layout, input.readOnly === true);
   const mountPaths = new Set(mounts.map((mount) => mount.path));
   const pinMode = (target: string): "rw" | "ro" => {
     let mode: "rw" | "ro" = "rw";

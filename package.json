@@ -1,6 +1,6 @@
 {
   "name": "@hamzaabili/opencode-sandbox",
-  "version": "0.5.3",
+  "version": "0.6.0",
   "description": "OpenCode plugin (V1+V2): agent shell commands run in a native OS sandbox by default — bubblewrap on Linux, Seatbelt on macOS — with a read-only system, a writable project, cleared environment and network denied by default. Trusted policy outside the workspace, protected OpenCode/Git config, a V2 in-process guard for file tools and webfetch. V2 also covers the terminal shell; V1 covers the agent bash tool. Fail-closed in enforce mode, zero runtime dependencies.",
   "type": "module",
   "license": "MIT",
@@ -64,7 +64,8 @@
     "compat": "bun run ci && bun run smoke",
     "doctor": "bun scripts/doctor.ts",
     "init": "bun scripts/init.ts",
-    "smoke": "bun scripts/smoke.ts"
+    "smoke": "bun scripts/smoke.ts && bun scripts/live.ts",
+    "live": "bun scripts/live.ts"
   },
   "devDependencies": {
     "@biomejs/biome": "^2.6.11",

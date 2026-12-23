@@ -35,7 +35,21 @@ import { probe, runProcess } from "./probe.ts";
 import { buildLinuxProfile } from "./profile.ts";
 import { removePlantedCommondir } from "./protected.ts";
 import { shellJoin } from "./quote.ts";
-import type { Platform, SandboxLayout, SandboxOptions } from "./types.ts";
+import type { NetworkMode, Platform, SandboxLayout, SandboxOptions } from "./types.ts";
+
+/** A wrapper that differs from the default one (escalation or read-only agent). */
+export interface WrapperVariant {
+  /** Direct network access (network escalation); filesystem rules unchanged. */
+  network?: "allow";
+  /** Workspace and writable paths read-only. */
+  readOnly?: boolean;
+}
+
+export interface OneShotWrapper {
+  wrapper: string;
+  /** Stop the proxy and remove the wrapper. Idempotent. */
+  close(): void;
+}
 
 export interface SandboxRuntime {
   platform: Platform;
@@ -47,6 +61,17 @@ export interface SandboxRuntime {
   wrapper: string;
   /** Protected paths still missing after placeholders were created (Linux). */
   uncoveredPaths: string[];
+  /**
+   * Path of a variant wrapper, generated and probed on first use, then
+   * cached until dispose. The default policy network (including the
+   * allowlist proxy) is kept unless `network: "allow"` is requested.
+   */
+  variant(spec: WrapperVariant): Promise<string>;
+  /**
+   * A wrapper whose only network is a fresh proxy allowing exactly `rules`
+   * (one escalated command). The caller closes it after the command.
+   */
+  oneShotNetwork(rules: readonly HostRule[], readOnly: boolean): Promise<OneShotWrapper>;
   dispose(): void;
 }
 
@@ -150,7 +175,10 @@ interface LinuxBridge {
   bunBeBun: boolean;
 }
 
-type RuntimeBase = Omit<SandboxRuntime, "dispose" | "uncoveredPaths">;
+type RuntimeBase = Omit<
+  SandboxRuntime,
+  "dispose" | "uncoveredPaths" | "variant" | "oneShotNetwork"
+>;
 
 /**
  * bubblewrap's PID-namespace reaper is PID 1 inside the sandbox and keeps the
@@ -368,80 +396,153 @@ export async function prepareRuntime(
       wrapper: path.join(dir, "shell"),
     };
 
-    let script: string;
-    if (platform === "linux") {
-      let bridge: LinuxBridge | undefined;
-      if (proxy !== undefined && proxy.endpoint.kind === "unix" && proxy.endpoint.socketPath) {
-        const scriptPath = path.join(dir, "proxy-bridge.mjs");
-        fs.writeFileSync(scriptPath, PROXY_BRIDGE_SCRIPT, { mode: 0o600, flag: "wx" });
-        fs.chmodSync(scriptPath, 0o600);
-        bridge = {
-          socketPath: proxy.endpoint.socketPath,
-          scriptPath,
-          runtimePath: fs.realpathSync.native(process.execPath),
-          bunBeBun: typeof (process.versions as { bun?: string }).bun === "string",
-        };
-      }
-      script = linuxScript(
-        base,
-        [
-          ...buildLinuxProfile({
-            layout,
-            network: effectiveNetwork,
-            passEnv: options.passEnv,
-            shell: options.shell,
-            env: process.env,
-          }),
-          "--setenv",
-          WORKSPACE_MARKER,
-          workspaceMarker(layout.workspace),
-        ],
-        bridge
-      );
-    } else {
-      const home = path.join(dir, "home");
+    const darwinHome = path.join(dir, "home");
+    if (platform === "darwin") {
       for (const sub of ["", "tmp", ".cache", ".config", ".local", ".local/share"]) {
-        fs.mkdirSync(path.join(home, sub), { recursive: true, mode: 0o700 });
+        fs.mkdirSync(path.join(darwinHome, sub), { recursive: true, mode: 0o700 });
       }
-      const profilePath = path.join(dir, "profile.sb");
-      const proxyPort =
-        proxy?.endpoint.kind === "tcp" && proxy.endpoint.port !== undefined
-          ? proxy.endpoint.port
-          : undefined;
-      const profile = buildDarwinProfile({
-        layout,
-        home,
-        network: effectiveNetwork,
-        passEnv: options.passEnv,
-        shell: options.shell,
-        env: process.env,
-        proxyPort,
-      });
-      fs.writeFileSync(profilePath, profile, { mode: 0o600, flag: "wx" });
-      script = darwinScript(
-        base,
-        profilePath,
-        darwinEnvironment({
+    }
+
+    /**
+     * Write and probe one wrapper. All wrappers share the layout, placeholders
+     * and protected paths; they differ only in network and read-only mounts.
+     */
+    const writeWrapper = async (
+      name: string,
+      network: NetworkMode,
+      readOnly: boolean,
+      withProxy: NetworkProxy | undefined
+    ): Promise<string> => {
+      const wrapper = path.join(dir, name);
+      let script: string;
+      if (platform === "linux") {
+        let bridge: LinuxBridge | undefined;
+        if (withProxy !== undefined && withProxy.endpoint.socketPath !== undefined) {
+          const scriptPath = path.join(dir, "proxy-bridge.mjs");
+          try {
+            fs.writeFileSync(scriptPath, PROXY_BRIDGE_SCRIPT, { mode: 0o600, flag: "wx" });
+          } catch (error) {
+            // Shared by every proxied wrapper of this runtime.
+            if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+          }
+          fs.chmodSync(scriptPath, 0o600);
+          bridge = {
+            socketPath: withProxy.endpoint.socketPath,
+            scriptPath,
+            runtimePath: fs.realpathSync.native(process.execPath),
+            bunBeBun: typeof (process.versions as { bun?: string }).bun === "string",
+          };
+        }
+        script = linuxScript(
+          { ...base, wrapper },
+          [
+            ...buildLinuxProfile({
+              layout,
+              network,
+              passEnv: options.passEnv,
+              shell: options.shell,
+              env: process.env,
+              readOnly,
+            }),
+            "--setenv",
+            WORKSPACE_MARKER,
+            workspaceMarker(layout.workspace),
+          ],
+          bridge
+        );
+      } else {
+        const profilePath = path.join(dir, `${name}.sb`);
+        const proxyPort =
+          withProxy?.endpoint.kind === "tcp" && withProxy.endpoint.port !== undefined
+            ? withProxy.endpoint.port
+            : undefined;
+        const input = {
           layout,
-          home,
-          network: effectiveNetwork,
+          home: darwinHome,
+          network,
           passEnv: options.passEnv,
           shell: options.shell,
           env: process.env,
           proxyPort,
-        })
-      );
-    }
+          readOnly,
+        };
+        fs.writeFileSync(profilePath, buildDarwinProfile(input), { mode: 0o600, flag: "wx" });
+        script = darwinScript({ ...base, wrapper }, profilePath, darwinEnvironment(input));
+      }
+      fs.writeFileSync(wrapper, script, { mode: 0o700, flag: "wx" });
+      fs.chmodSync(wrapper, 0o700);
+      await probeWrapper(wrapper, layout.workspace);
+      return wrapper;
+    };
 
-    fs.writeFileSync(base.wrapper, script, { mode: 0o700, flag: "wx" });
-    fs.chmodSync(base.wrapper, 0o700);
-    await probeWrapper(base.wrapper, layout.workspace);
+    await writeWrapper("shell", effectiveNetwork, false, proxy);
+
+    const variants = new Map<string, Promise<string>>();
+    const oneShots = new Set<OneShotWrapper>();
+    let counter = 0;
+    const variant = (spec: WrapperVariant): Promise<string> => {
+      const direct = spec.network === "allow";
+      const readOnly = spec.readOnly === true;
+      if (!direct && !readOnly) return Promise.resolve(base.wrapper);
+      const key = `${direct ? "net" : "policy"}-${readOnly ? "ro" : "rw"}`;
+      let pending = variants.get(key);
+      if (pending === undefined) {
+        pending = writeWrapper(
+          `shell-${key}`,
+          direct ? "allow" : effectiveNetwork,
+          readOnly,
+          direct ? undefined : proxy
+        );
+        // A failed variant is not cached: the next request retries cleanly.
+        pending.catch(() => variants.delete(key));
+        variants.set(key, pending);
+      }
+      return pending;
+    };
+    const oneShotNetwork = async (
+      rules: readonly HostRule[],
+      readOnly: boolean
+    ): Promise<OneShotWrapper> => {
+      const name = `shell-once-${++counter}`;
+      const oneShotProxy = await startNetworkProxy(rules, {
+        endpoint:
+          platform === "linux" ? { kind: "unix", path: proxySocketPath(dir) } : { kind: "tcp" },
+      });
+      let closed = false;
+      const handle: OneShotWrapper = {
+        wrapper: path.join(dir, name),
+        close() {
+          if (closed) return;
+          closed = true;
+          oneShots.delete(handle);
+          void oneShotProxy.close().catch(() => {});
+          for (const file of [handle.wrapper, `${handle.wrapper}.sb`]) {
+            fs.rmSync(file, { force: true });
+          }
+        },
+      };
+      oneShots.add(handle);
+      try {
+        await writeWrapper(name, "deny", readOnly, oneShotProxy);
+      } catch (error) {
+        handle.close();
+        throw error;
+      }
+      return handle;
+    };
+
+    const dispose = () => {
+      for (const handle of [...oneShots]) handle.close();
+      cleanup();
+    };
     return {
       ok: true,
       runtime: {
         ...base,
         uncoveredPaths,
-        dispose: cleanup,
+        variant,
+        oneShotNetwork,
+        dispose,
       },
     };
   } catch (error) {

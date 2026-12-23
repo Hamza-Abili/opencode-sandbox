@@ -13,13 +13,26 @@
  */
 
 import fs from "node:fs";
+import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 
 const PLUGIN_ROOT = process.env.PLUGIN_SPEC ?? path.resolve(import.meta.dir, "..");
 const OPENCODE = process.env.OPENCODE_BIN ?? "opencode";
 const password = crypto.randomUUID();
-const port = 49700 + (process.pid % 200);
+// Ask the kernel for a free port (a pid-derived port collided between runs).
+const port = await new Promise<number>((resolve, reject) => {
+  const probe = net.createServer();
+  probe.once("error", reject);
+  probe.listen(0, "127.0.0.1", () => {
+    const address = probe.address();
+    probe.close(() =>
+      typeof address === "object" && address !== null
+        ? resolve(address.port)
+        : reject(new Error("no port"))
+    );
+  });
+});
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "osb-smoke-"));
 const project = path.join(root, "project");

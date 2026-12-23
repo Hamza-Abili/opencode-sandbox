@@ -13,6 +13,7 @@ import { normalizeUnsandboxedPattern } from "./escape.ts";
 import { normalizeNetworkPattern } from "./network.ts";
 import {
   DEFAULT_OPTIONS,
+  type EscalationLevel,
   type SandboxOptions,
   type ToolGuardMode,
   type WebFetchMode,
@@ -24,6 +25,35 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const HOST_LABEL = /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/;
+/** Agent IDs and MCP server names: printable, no whitespace, bounded. */
+const NAME = /^[A-Za-z0-9_.:@/-]{1,100}$/;
+
+const ESCALATION_RANK: Record<EscalationLevel, number> = { off: 0, network: 1, host: 2 };
+
+/** The lower (stricter) of two escalation levels. */
+export function lowerEscalation(left: EscalationLevel, right: EscalationLevel): EscalationLevel {
+  return ESCALATION_RANK[left] <= ESCALATION_RANK[right] ? left : right;
+}
+
+/** True when `requested` is at or below the `allowed` level (and not off). */
+export function escalationAllows(allowed: EscalationLevel, requested: EscalationLevel): boolean {
+  return requested !== "off" && ESCALATION_RANK[requested] <= ESCALATION_RANK[allowed];
+}
+
+function nameList(
+  record: Record<string, unknown>,
+  key: "readOnlyAgents" | "sandboxMcpExclude",
+  errors: string[]
+): string[] {
+  const value = record[key];
+  if (value === undefined) return [];
+  const entries = stringList(value);
+  if (entries === undefined || !entries.every((entry) => NAME.test(entry))) {
+    errors.push(`${key} must be an array of names`);
+    return [];
+  }
+  return [...new Set(entries)];
+}
 
 function stringList(value: unknown): string[] | undefined {
   if (!Array.isArray(value) || !value.every((item) => typeof item === "string")) return undefined;
@@ -258,6 +288,33 @@ export function parseOptionsSafe(raw: unknown, cwd: string): ParsedOptions {
     toolGuard = "enforce";
   }
 
+  let escalation: EscalationLevel = DEFAULT_OPTIONS.escalation;
+  if (record.escalation !== undefined) {
+    present.add("escalation");
+    if (
+      record.escalation === "off" ||
+      record.escalation === "network" ||
+      record.escalation === "host"
+    ) {
+      escalation = record.escalation;
+    } else {
+      errors.push('escalation must be "off", "network" or "host"');
+      escalation = "off";
+    }
+  }
+
+  if (record.readOnlyAgents !== undefined) present.add("readOnlyAgents");
+  const readOnlyAgents = nameList(record, "readOnlyAgents", errors);
+
+  let sandboxMcp = DEFAULT_OPTIONS.sandboxMcp;
+  if (record.sandboxMcp !== undefined) {
+    present.add("sandboxMcp");
+    if (typeof record.sandboxMcp === "boolean") sandboxMcp = record.sandboxMcp;
+    else errors.push("sandboxMcp must be a boolean");
+  }
+  if (record.sandboxMcpExclude !== undefined) present.add("sandboxMcpExclude");
+  const sandboxMcpExclude = nameList(record, "sandboxMcpExclude", errors);
+
   return {
     options: {
       network,
@@ -272,6 +329,10 @@ export function parseOptionsSafe(raw: unknown, cwd: string): ParsedOptions {
       webfetchAllowlist: [...webfetchAllowlist],
       deniedPaths: [...deniedPaths],
       unsandboxedCommands: [...unsandboxedCommands],
+      escalation,
+      readOnlyAgents,
+      sandboxMcp,
+      sandboxMcpExclude,
     },
     errors,
     present,
