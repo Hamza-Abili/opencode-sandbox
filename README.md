@@ -385,8 +385,10 @@ policy only when a tool cannot be made proxy-aware.
   synthetic home (including its `tmp`) and explicit writable paths; host temp
   dirs are not visible. `TMPDIR` points at the synthetic home temp.
 - **Environment**: cleared and rebuilt from `PATH`, `TERM`, locale, `TZ`, a
-  synthetic `HOME` plus `passEnv`. `--clearenv` is used on Linux; `env -i` on
-  macOS.
+  synthetic `HOME` plus `passEnv`. On Linux bwrap itself is started with
+  `env -i` (its PID-namespace reaper, `/proc/1` inside the sandbox, would
+  otherwise keep OpenCode's environment) and the command gets `--clearenv`;
+  `env -i` on macOS.
 - **Process**: `--unshare-all`, `--cap-drop ALL`, `--die-with-parent`,
   `--new-session` (Linux); Seatbelt confinement is inherited by every child
   (macOS).
@@ -700,7 +702,7 @@ The integration suite runs real sandboxes; unit tests use fakes only for host
 surfaces that are not the sandbox itself:
 
 - Linux: workspace writes, host-path denial, host-home invisibility, environment
-  scrubbing, network denial, extra mount opt-in, readable/writable mount
+  scrubbing (including every `/proc/*/environ` visible inside), network denial, extra mount opt-in, readable/writable mount
   precedence, working-directory handling and wrapper escape refusal.
 - macOS: the same suite on a real GitHub macOS runner via `/usr/bin/sandbox-exec`.
 - Policy trust: a hostile `opencode.json` cannot widen the sandbox; a trusted

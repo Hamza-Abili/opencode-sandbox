@@ -289,6 +289,34 @@ describe("real sandbox integration", () => {
     }
   });
 
+  test("cannot read the parent's or any host process environment via /proc (Linux)", async () => {
+    if (!runnable || platform !== "linux") return;
+    const workspace = tempDir();
+    const { app, run } = await sandbox(workspace);
+    try {
+      // The marker is in the wrapper's (host) environment only.
+      const result = await run(
+        [
+          "found=0",
+          "for f in /proc/[0-9]*/environ; do",
+          '  if tr "\\0" "\\n" < "$f" 2>/dev/null | grep -q osb-proc-marker; then found=1; fi',
+          "done",
+          'printf "found=%s pids=%s" "$found" "$(ls -d /proc/[0-9]* | wc -l)"',
+        ].join("\n"),
+        workspace,
+        { OSB_PROC_MARKER: "osb-proc-marker" }
+      );
+      expect(result.code).toBe(0);
+      expect(result.stdout).toContain("found=0");
+      // A fresh PID namespace: only the sandbox's own few processes exist.
+      const pids = Number(/pids=\s*(\d+)/.exec(result.stdout)?.[1] ?? "999");
+      expect(pids).toBeLessThan(10);
+    } finally {
+      app.dispose();
+      fs.rmSync(workspace, { recursive: true, force: true });
+    }
+  });
+
   test("enforces a networkAllowlist through the host proxy", async () => {
     if (!runnable) return;
     const workspace = tempDir();

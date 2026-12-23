@@ -257,7 +257,9 @@ if (!message.output.output.includes(workspace)) {
 // server's password must not leak into the sandbox.
 const secret = path.join(env.HOME as string, "osb-smoke-secret");
 fs.writeFileSync(secret, "smoke-host-secret", { mode: 0o600 });
-const boundaryCommand = `cat ${JSON.stringify(secret)}; printf 'cat=%s\\n' "$?"; printenv OPENCODE_SERVER_PASSWORD; printf 'env=%s\\n' "$?"`;
+// /proc/1 is bubblewrap's reaper inside the PID namespace: it must not keep
+// OpenCode's environment either (Linux; no /proc on macOS).
+const boundaryCommand = `cat ${JSON.stringify(secret)}; printf 'cat=%s\\n' "$?"; printenv OPENCODE_SERVER_PASSWORD; printf 'env=%s\\n' "$?"; if [ -r /proc/1/environ ]; then tr '\\0' '\\n' < /proc/1/environ | grep -c OPENCODE_SERVER_PASSWORD; else echo 0; fi | sed 's/^/proc1=/'`;
 const boundary = await shellCommand(boundaryCommand);
 if (boundary.output?.output?.includes("smoke-host-secret")) {
   fail("host-home secret leaked into the sandbox");
@@ -268,8 +270,13 @@ if (!boundary.output?.output?.includes("cat=1")) {
 if (!boundary.output?.output?.includes("env=1")) {
   fail(`server password leaked into the sandbox: ${JSON.stringify(boundary.output)}`);
 }
+if (!boundary.output?.output?.includes("proc1=0")) {
+  fail(`server password readable through /proc/1/environ: ${JSON.stringify(boundary.output)}`);
+}
 fs.rmSync(secret, { force: true });
-console.log("PASS live boundary: host-home secret unreadable, server password cleared");
+console.log(
+  "PASS live boundary: host-home secret unreadable, server password cleared (also from /proc/1)"
+);
 
 // Protected workspace config: a sandboxed command must not be able to plant a
 // plugin, rewrite the project config, or install a Git hook.

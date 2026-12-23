@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.5.3 — security: host environment readable through /proc/1 (Linux)
+
+- **Security: OpenCode's environment was readable inside the Linux sandbox.**
+  bubblewrap's PID-namespace reaper is PID 1 inside the sandbox and kept the
+  environment bwrap was started with; `--clearenv` only cleared the command's
+  own environment. A sandboxed command could therefore read OpenCode's full
+  environment (provider API keys, `OPENCODE_SERVER_PASSWORD`, any other
+  secret in the host process environment) from `/proc/1/environ`. The
+  generated wrapper now starts bwrap through `/usr/bin/env -i`, so no process
+  visible inside the sandbox carries the host environment. Affects every
+  release up to 0.5.2 on Linux; macOS already started `sandbox-exec` with
+  `env -i` and was not affected. Rotate secrets that were present in
+  OpenCode's environment if untrusted code ran in the sandbox.
+- Tests: a real-bwrap test scans every `/proc/*/environ` visible inside the
+  sandbox for a host-only marker, and the live smoke checks that the server
+  password is absent from `/proc/1/environ`.
+
 ## 0.5.2 — security: hook managers, Git config targets and missing paths
 
 - **Security: Git hook managers and `core.hooksPath`.** A workspace

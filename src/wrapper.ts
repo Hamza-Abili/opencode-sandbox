@@ -152,9 +152,17 @@ interface LinuxBridge {
 
 type RuntimeBase = Omit<SandboxRuntime, "dispose" | "uncoveredPaths">;
 
+/**
+ * bubblewrap's PID-namespace reaper is PID 1 inside the sandbox and keeps the
+ * environment bwrap was started with; `--clearenv` only applies to the child.
+ * Start bwrap itself with an empty environment so `/proc/1/environ` cannot
+ * expose OpenCode's environment (provider keys, server password).
+ */
+const LINUX_ENV = fs.existsSync("/usr/bin/env") ? "/usr/bin/env" : "/bin/env";
+
 function linuxScript(runtime: RuntimeBase, args: string[], bridge?: LinuxBridge): string {
   const { binary, shell } = runtime;
-  const base = shellJoin([binary, ...args]);
+  const base = shellJoin([LINUX_ENV, "-i", binary, ...args]);
   if (bridge === undefined) {
     const invocation = [
       base,
