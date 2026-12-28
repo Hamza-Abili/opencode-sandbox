@@ -763,7 +763,11 @@ the host already has:
 Use a VM for full process isolation, a container for a separate userland, or
 this plugin when the shell commands of your existing OpenCode session should
 stay confined without changing how OpenCode starts. The two compose: this shell
-boundary can run inside a whole-process sandbox.
+boundary can run inside a whole-process sandbox. To run this plugin *inside* a
+hardened Docker container, the container needs nested namespaces, a small
+seccomp allowlist and `systempaths=unconfined`; see
+[Recipes](docs/recipes.md#inside-a-hardened-docker-container) for the verified
+setup and its trade-offs.
 
 ## Whole-process sandboxes (nono, OpenShell)
 

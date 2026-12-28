@@ -102,6 +102,16 @@ export function usernsDenied(error: string | undefined): boolean {
   );
 }
 
+/**
+ * Docker masks and read-only-binds paths under /proc by default, which makes
+ * bubblewrap's proc mount fail with EPERM inside a container. Keep this
+ * separate from usernsDenied: the fix is systempaths=unconfined, not AppArmor.
+ */
+export function procMountDenied(error: string | undefined): boolean {
+  if (error === undefined) return false;
+  return /can't mount proc/i.test(error);
+}
+
 function policySummary(options: SandboxOptions) {
   return {
     network: options.network,
@@ -299,6 +309,10 @@ async function main(): Promise<number> {
       ) {
         console.log(
           "next: AppArmor restricts unprivileged user namespaces; enable the bwrap-userns-restrict profile (README, Requirements)."
+        );
+      } else if (resolved?.ok && platform === "linux" && procMountDenied(sandboxError)) {
+        console.log(
+          "next: if running in a container, /proc masking can block bubblewrap; add security-opt systempaths=unconfined and the seccomp allowlist from docs/recipes.md (Inside a hardened Docker container)."
         );
       } else if (resolved?.ok) {
         console.log(
