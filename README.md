@@ -99,8 +99,9 @@ for its documented limitations.
   [bubblewrap-on-ubuntu](https://github.com/dfaerch/bubblewrap-on-ubuntu)
   for background and a patched 24.04 profile if Flatpak apps regress.
 - **macOS**: built-in `/usr/bin/sandbox-exec` (Seatbelt). Works on current
-  macOS releases; the CI matrix runs the real macOS integration tests on a
-  GitHub macOS runner.
+  macOS releases. Hosted macOS CI is not gated (GitHub's arm64 runners were
+  repeatedly unavailable); run the real Seatbelt integration tests locally on
+  a Mac with `SANDBOX_REQUIRE_SANDBOX_EXEC=1 SANDBOX_TEST_INTERNET=1 bun run ci`.
 - **Windows**: run OpenCode inside **WSL2**. The WSL distro is a normal Linux
   host, so bubblewrap and this plugin work unchanged. Keep projects under the
   Linux filesystem (`~/...`, not `/mnt/c/...`) for correct permissions and
@@ -801,7 +802,8 @@ surfaces that are not the sandbox itself:
 - Linux: workspace writes, host-path denial, host-home invisibility, environment
   scrubbing (including every `/proc/*/environ` visible inside), network denial, extra mount opt-in, readable/writable mount
   precedence, working-directory handling and wrapper escape refusal.
-- macOS: the same suite on a real GitHub macOS runner via `/usr/bin/sandbox-exec`.
+- macOS: the same suite locally on a Mac via `/usr/bin/sandbox-exec`
+  (`SANDBOX_REQUIRE_SANDBOX_EXEC=1 SANDBOX_TEST_INTERNET=1 bun run ci`); not gated in hosted CI.
 - Policy trust: a hostile `opencode.json` cannot widen the sandbox; a trusted
   file can; malformed/unsafe policy files are ignored in favour of defaults.
 - Workspace hardening: `.opencode`, `opencode.json`, Git hooks/config and
@@ -836,11 +838,11 @@ bun run doctor  # non-destructive policy/bwrap/Seatbelt/WSL diagnostics
 bun run compat  # ci + smoke; the daily upstream-watch runs this before moving the tested-on anchor
 ```
 
-CI makes a working sandbox a hard requirement
-(`SANDBOX_REQUIRE_BWRAP=1` on Linux,
-`SANDBOX_REQUIRE_SANDBOX_EXEC=1` on macOS), so integration tests cannot silently
-skip. The tagged release is gated on the same Ubuntu+macOS matrix before npm
-publish.
+CI makes a working bwrap sandbox a hard requirement (`SANDBOX_REQUIRE_BWRAP=1`),
+so the Linux integration tests cannot silently skip. The tagged release is
+gated on the same Ubuntu job before npm publish. The macOS Seatbelt suite is
+not gated in hosted CI; run it locally on a Mac with
+`SANDBOX_REQUIRE_SANDBOX_EXEC=1 SANDBOX_TEST_INTERNET=1` before a macOS-sensitive release.
 
 ## Diagnostics
 
